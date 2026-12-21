@@ -1,7 +1,7 @@
 # Python packages of the Vivo VideoMocap engine (Python 3.10, Windows). Installed by setup\install_engine.ps1 after
 # torch 2.7.1 + torchvision 0.22.1 (CUDA 12.8 build). Versions pinned to the tested set.
-chumpy @ https://github.com/mattloper/chumpy/archive/580566eafc9ac68b2614b64d6f7aaa84eebb70da.zip
 gdown==5.2.0
+setuptools==69.5.1
 absl-py==2.5.1
 aiohappyeyeballs==2.7.1
 aiohttp==3.14.5

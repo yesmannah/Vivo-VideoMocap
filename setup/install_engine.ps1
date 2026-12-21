@@ -109,6 +109,8 @@ $marker = Join-Path $Env "vivo_packages_ok.txt"
 if (-not (Test-Path $marker)) {
     Run $Py @("-m", "pip", "install", "torch==2.7.1", "torchvision==0.22.1", "--index-url", "https://download.pytorch.org/whl/cu128")
     Run $Py @("-m", "pip", "install", "-r", (Join-Path $PSScriptRoot "requirements-engine.txt"))
+    # chumpy (needed to read the SMPL / MANO pickles) imports pip in its setup.py: build it without isolation
+    Run $Py @("-m", "pip", "install", "--no-build-isolation", "--no-deps", "chumpy @ https://github.com/mattloper/chumpy/archive/580566eafc9ac68b2614b64d6f7aaa84eebb70da.zip")
     $wheel = Join-Path $Downloads $PYTORCH3D_WHEEL
     Get-File "$RELEASE/$PYTORCH3D_WHEEL" $wheel
     Run $Py @("-m", "pip", "install", "--no-deps", $wheel)
@@ -132,22 +134,36 @@ if (-not (Test-Path $gvhmrInstalled)) {
 Done "GVHMR\ and WiLoR\ ready"
 
 # ---------------------------------------------------------------- 4. weights
-Step "4/6  Model weights (GVHMR from its Google Drive, WiLoR from Hugging Face)"
+Step "4/6  Model weights (GVHMR release files, WiLoR from Hugging Face)"
 $ck = Join-Path $Root "GVHMR\inputs\checkpoints"
-$drive = @(
-    @("1c9iCeKFN4Kr6cMPJ9Ss6Jdc3SZFnO5NP", "gvhmr\gvhmr_siga24_release.ckpt"),
-    @("1X5hvVqvqI9tvjUCb2oAlZxtgIKD9kvsc", "hmr2\epoch=10-step=25000.ckpt"),
-    @("1sR8xZD9wrZczdDVo6zKscNLwvarIRhP5", "vitpose\vitpose-h-multi-coco.pth"),
-    @("1_HGm-lqIH83-M1ML4bAXaqhm_eT2FKo5", "yolo\yolov8x.pt")
+# GVHMR's own Google Drive first; Drive often refuses popular files for a day ("too many users"), so then the same
+# files from a Hugging Face copy. Every file is checked against the SHA-256 of the official release.
+$mirror = "https://huggingface.co/camenduru/GVHMR/resolve/main"
+$weights = @(
+    @("gvhmr\gvhmr_siga24_release.ckpt", "1c9iCeKFN4Kr6cMPJ9Ss6Jdc3SZFnO5NP", "4fae7da2de388d5da3514cb27a2d003f364dacb280e9cf88972b710e589c6b91"),
+    @("hmr2\epoch=10-step=25000.ckpt", "1X5hvVqvqI9tvjUCb2oAlZxtgIKD9kvsc", "2dcf79638109781d1ae5f5c44fee5f55bc83291c210653feead9b7f04fa6f20e"),
+    @("vitpose\vitpose-h-multi-coco.pth", "1sR8xZD9wrZczdDVo6zKscNLwvarIRhP5", "50e33f4077ef2a6bcfd7110c58742b24c5859b7798fb0eedd6d2215e0a8980bc")
 )
-foreach ($d in $drive) {
-    $dest = Join-Path $ck $d[1]
+foreach ($w in $weights) {
+    $dest = Join-Path $ck $w[0]
     if (Test-Path $dest) { continue }
     New-Item -ItemType Directory -Force (Split-Path $dest) | Out-Null
-    Write-Host "   downloading $($d[1]) ..."
-    Run $Py @("-m", "gdown", "--quiet", "-O", "$dest.part", $d[0])
-    Move-Item -Force "$dest.part" $dest
+    $part = "$dest.part"
+    Write-Host "   downloading $($w[0]) ..."
+    $ErrorActionPreference = "Continue"
+    & $Py -m gdown --quiet -O $part $w[1] 2>$null
+    $ErrorActionPreference = "Stop"
+    if (-not (Test-Path $part) -or (Get-FileHash $part -Algorithm SHA256).Hash -ne $w[2].ToUpper()) {
+        if (Test-Path $part) { Remove-Item -Force $part }
+        Write-Host "   (Google Drive refused it; using the Hugging Face copy)"
+        & curl.exe -L --fail --retry 3 --silent --show-error -o $part "$mirror/$($w[0].Replace('\', '/'))"
+    }
+    if (-not (Test-Path $part) -or (Get-FileHash $part -Algorithm SHA256).Hash -ne $w[2].ToUpper()) {
+        throw "could not download $($w[0]) (or it is not the official file). Try again later."
+    }
+    Move-Item -Force $part $dest
 }
+Get-File "https://github.com/ultralytics/assets/releases/download/v8.2.0/yolov8x.pt" (Join-Path $ck "yolo\yolov8x.pt")
 $hf = "https://huggingface.co/spaces/rolpotamias/WiLoR/resolve/main/pretrained_models"
 Get-File "$hf/detector.pt" (Join-Path $Root "WiLoR\pretrained_models\detector.pt")
 Get-File "$hf/wilor_final.ckpt" (Join-Path $Root "WiLoR\pretrained_models\wilor_final.ckpt")
