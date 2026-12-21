@@ -1,0 +1,26 @@
+diff --git a/setup.py b/setup.py
+index 5a6201a..86d6ee2 100755
+--- a/setup.py
++++ b/setup.py
+@@ -49,7 +49,11 @@ def get_extensions():
+     source_cuda = glob.glob(os.path.join(extensions_dir, "**", "*.cu"), recursive=True)
+     extension = CppExtension
+ 
+-    extra_compile_args = {"cxx": ["-std=c++17"]}
++    if os.name == "nt":
++        # MSVC: needs explicit C++17, correct __cplusplus and UTF-8 source (Korean locale)
++        extra_compile_args = {"cxx": ["/std:c++17", "/Zc:__cplusplus", "/utf-8", "/permissive-"]}
++    else:
++        extra_compile_args = {"cxx": ["-std=c++17"]}
+     define_macros = []
+     include_dirs = [extensions_dir]
+ 
+@@ -75,6 +79,8 @@ def get_extensions():
+         ]
+         if os.name != "nt":
+             nvcc_args.append("-std=c++17")
++        else:
++            nvcc_args += ["-std=c++17", "-Xcompiler", "/Zc:__cplusplus", "-Xcompiler", "/utf-8"]
+         if cub_home is None:
+             prefix = os.environ.get("CONDA_PREFIX", None)
+             if prefix is not None and os.path.isdir(prefix + "/include/cub"):

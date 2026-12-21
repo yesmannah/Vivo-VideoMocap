@@ -1,0 +1,34 @@
+# environments and builds
+.venv/
+build/
+dist/
+release/
+*.spec.bak
+__pycache__/
+*.pyc
+*.log
+*.lnk
+
+# the engine made by "Setup Engine.bat" (Python environment, downloads, portable Blender)
+engine/
+models/
+
+# results and input videos
+outputs/
+videos/
+
+# GVHMR and WiLoR are downloaded by Setup Engine from their own repositories (their licenses do not allow sharing)
+GVHMR/
+WiLoR/
+
+# model files: SMPL / SMPL-X / MANO / GVHMR / WiLoR weights may not be redistributed
+*.ckpt
+*.pth
+*.pt
+*.pkl
+*.npz
+*.whl
+
+# third-party source checkouts / build trees
+third_party_build/pytorch3d/
+third_party_build/wheels/

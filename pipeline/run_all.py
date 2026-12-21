@@ -1,0 +1,187 @@
+"""Video -> GVHMR (body) -> WiLoR (hands) -> merge/smooth -> overlay videos -> BVH/FBX.
+
+Usage (mocap env):
+  python pipeline/run_all.py --video videos/take01.mp4
+Outputs go to outputs/<video name>/.
+Each stage is skipped if its result already exists (use --force to redo a stage onwards).
+"""
+import argparse
+import json
+import os
+import subprocess
+import sys
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE))
+from common import ROOT, copy_is_current, video_fps  # noqa: E402
+from stage_scene import SCENE_VERSION  # noqa: E402
+
+import numpy as np  # noqa: E402
+
+PY = sys.executable
+# behave like an activated conda env (ffmpeg, CUDA DLLs live in <env>\Library\bin)
+_env = Path(PY).parent
+os.environ["PATH"] = os.pathsep.join([str(_env / "Library" / "bin"), str(_env / "Scripts"), str(_env), os.environ.get("PATH", "")])
+PEOPLE_FILE = "people.json"
+STAGES = ["gvhmr", "wilor", "merge", "scene", "render", "export"]
+
+
+def run(cmd, cwd=None):
+    print("\n>>", " ".join(str(c) for c in cmd), flush=True)
+    r = subprocess.run([str(c) for c in cmd], cwd=cwd)
+    if r.returncode != 0:
+        raise SystemExit(f"stage failed: {cmd[1]}")
+
+
+def range_label(t):
+    m, sec = divmod(t, 60.0)
+    return f"{int(m)}m{sec:04.1f}s"
+
+
+def cut_range(video, start, end, clip_dir):
+    """Cut [start, end] seconds out of the video into its own clip (frame-accurate re-encode); the clip becomes the
+    take, named <video>_<start>-<end>, e.g. ksw_1m05.0s-1m40.0s."""
+    fps, n, w, h = video_fps(video)
+    duration = n / fps if fps else 0.0
+    start = max(start or 0.0, 0.0)
+    end = min(end if end is not None else duration, duration) if duration else end
+    if end is None or end - start < 0.2:
+        raise SystemExit(f"range {start:.2f}-{end} s is empty (video is {duration:.2f} s)")
+    clip_dir.mkdir(parents=True, exist_ok=True)
+    clip = clip_dir / f"{video.stem}_{range_label(start)}-{range_label(end)}.mp4"
+    if clip.exists():
+        print(f"[run] range {start:.2f}-{end:.2f} s: using {clip.name}")
+        return clip
+    print(f"[run] cutting {start:.2f}-{end:.2f} s out of {video.name} ...", flush=True)
+    tmp = clip.with_suffix(".part.mp4")
+    cmd = ["ffmpeg", "-y", "-hide_banner", "-loglevel", "error", "-ss", f"{start:.3f}", "-i", str(video), "-t", f"{end - start:.3f}",
+           "-map", "0:v:0", "-c:v", "libx264", "-preset", "veryfast", "-crf", "15", "-pix_fmt", "yuv420p", "-an", str(tmp)]
+    r = subprocess.run(cmd)
+    if r.returncode != 0 or not tmp.exists():
+        raise SystemExit("cutting the range failed (ffmpeg)")
+    tmp.replace(clip)
+    return clip
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--video", required=True)
+    ap.add_argument("--name", default=None, help="base name of the BVH/FBX (default: take name)")
+    ap.add_argument("--take_name", default=None, help="output folder name (default: video file name, as GVHMR names it)")
+    ap.add_argument("--fps", type=float, default=None, help="frame rate of the original video (default: read from --video)")
+    ap.add_argument("--f_mm", type=int, default=None, help="lens focal length (35mm equiv), improves accuracy if known")
+    ap.add_argument("--floor", choices=["contact", "once"], default="contact",
+                    help="contact: planted feet on the floor on every frame; once: GVHMR heights, one floor for the take")
+    ap.add_argument("--start", type=float, default=None, help="capture only from this time (seconds)")
+    ap.add_argument("--end", type=float, default=None, help="capture only up to this time (seconds)")
+    ap.add_argument("--people", type=int, default=1, help="how many people to capture, biggest first")
+    ap.add_argument("--force", choices=STAGES, default=None, help="re-run from this stage onwards")
+    ap.add_argument("--hand_kp", action="store_true", help="also render raw hand keypoint debug video")
+    ap.add_argument("--no_render", action="store_true", help="skip the overlay videos (the app draws its own overlay)")
+    ap.add_argument("--no_export", action="store_true", help="skip BVH/FBX export")
+    ap.add_argument("--merge_args", default="", help='extra args for stage_merge, e.g. "--smooth_finger_sec 0.06"')
+    args = ap.parse_args()
+
+    video = Path(args.video).resolve()
+    out_root = ROOT / "outputs"
+    if args.start is not None or args.end is not None:
+        video = cut_range(video, args.start, args.end, out_root / "_clips")
+    take = args.take_name or video.stem
+    name = args.name or take
+    gdir = out_root / take  # GVHMR names its folder after the video file
+    fps, n, w, h = video_fps(video)
+    fps = args.fps or fps
+    print(f"[run] {video.name}: {n} frames, {fps:.2f} fps, {w}x{h} -> {gdir}")
+    print(f"[run] take: {take}", flush=True)
+    force_from = STAGES.index(args.force) if args.force else len(STAGES)
+
+    def need(stage, marker):
+        todo = STAGES.index(stage) >= force_from or not (gdir / marker).exists()
+        # progress marker read by the Vivo VideoMocap app
+        print(f"[stage] {stage} {STAGES.index(stage) + 1}/{len(STAGES)} {'run' if todo else 'skip'}", flush=True)
+        return todo
+
+    # --- body (GVHMR): one folder per person; person 1 is the take folder itself
+    def people_dirs():
+        info = gdir / PEOPLE_FILE
+        if info.exists():
+            data = json.loads(info.read_text())
+            return data.get("requested", 1), [(gdir / e["dir"]).resolve() for e in data["people"]]
+        if (gdir / "hmr4d_results.pt").exists():  # a take made before multi-person support
+            return 1, [gdir]
+        return 0, []
+
+    if not copy_is_current(video, gdir / "0_input_video.mp4"):
+        # made before rotation support from a sideways / upside-down phone video: everything was wrong; redo it all
+        print("[run] this take was made from a turned copy of the video; redoing every step", flush=True)
+        force_from = 0
+        args.force = "gvhmr"
+    requested, dirs = people_dirs()
+    body_todo = (STAGES.index("gvhmr") >= force_from or requested < args.people
+                 or not dirs or any(not (d / "hmr4d_results.pt").exists() for d in dirs[: args.people]))
+    print(f"[stage] gvhmr 1/{len(STAGES)} {'run' if body_todo else 'skip'}", flush=True)
+    if body_todo:
+        if take != video.stem:
+            raise SystemExit(f"--take_name {take} differs from the video name {video.stem}: the body stage would write elsewhere")
+        cmd = [PY, HERE / "stage_gvhmr.py", "--video", video, "--output_root", out_root, "--people", args.people]
+        if args.f_mm:
+            cmd += ["--f_mm", args.f_mm]
+        if args.force == "gvhmr":
+            cmd.append("--force")
+        run(cmd)
+        requested, dirs = people_dirs()
+    dirs = dirs[: args.people]
+    names = [name if i == 0 else f"{name}_p{i + 1}" for i in range(len(dirs))]
+    many = len(dirs) > 1
+    print(f"[run] people: {len(dirs)}", flush=True)
+    video_copy = gdir / "0_input_video.mp4"
+
+    def each(stage, marker, make_cmd):
+        todo = [i for i, d in enumerate(dirs) if STAGES.index(stage) >= force_from or not (d / marker(i)).exists()]
+        print(f"[stage] {stage} {STAGES.index(stage) + 1}/{len(STAGES)} {'run' if todo else 'skip'}", flush=True)
+        for i in todo:
+            if many:
+                print(f"[person] {i + 1}/{len(dirs)}", flush=True)
+            run(make_cmd(i, dirs[i]))
+
+    # a scene made by an older version of the scene stage (e.g. before the floor fix) is redone, and so is its export
+    for i, d in enumerate(dirs):
+        scene = d / "vivo_scene.npz"
+        if scene.exists():
+            try:
+                with np.load(scene) as z:
+                    old = int(z["version"]) < SCENE_VERSION or str(z["floor_mode"]) != args.floor
+            except Exception:  # noqa: BLE001
+                old = True
+            if old:
+                print(f"[run] person {i + 1}: 3D scene made by an older version or other floor setting; redoing it", flush=True)
+                for f in (scene, d / f"{names[i]}.fbx", d / f"{names[i]}.bvh"):
+                    f.unlink(missing_ok=True)
+
+    each("wilor", lambda i: "hands_raw.npz", lambda i, d: [PY, HERE / "stage_wilor.py", "--gvhmr_dir", d, "--video", video_copy])
+    each("merge", lambda i: "smplx_result.npz",
+         lambda i, d: [PY, HERE / "stage_merge.py", "--gvhmr_dir", d, "--fps", fps, *args.merge_args.split()])
+    each("scene", lambda i: "vivo_scene.npz",
+         lambda i, d: [PY, HERE / "stage_scene.py", "--gvhmr_dir", d, "--video", video_copy, "--ref_dir", dirs[0],
+                      "--floor", args.floor])
+    if args.no_render:
+        print("[stage] render skipped (--no_render)", flush=True)
+    elif need("render", "final_compare.mp4"):  # overlay videos: person 1
+        run([PY, HERE / "stage_render.py", "--gvhmr_dir", gdir] + (["--hand_kp"] if args.hand_kp else []))
+    if args.no_export:
+        print("[stage] export skipped (--no_export)", flush=True)
+    else:
+        each("export", lambda i: f"{names[i]}.fbx", lambda i, d: [PY, HERE / "stage_export.py", "--gvhmr_dir", d, "--name", names[i]])
+
+    print(f"\n[run] done. Results in {gdir}")
+    files = [gdir / f for f in ["final_compare.mp4", "final_overlay.mp4", "final_global.mp4"]]
+    for d, n in zip(dirs, names):
+        files += [d / f"{n}.fbx", d / f"{n}.bvh"]
+    for f in files:
+        if f.exists():
+            print("  ", f)
+
+
+if __name__ == "__main__":
+    main()
