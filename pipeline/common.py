@@ -130,6 +130,56 @@ def smplx_forward(model, params, device="cpu", batch=256):
     return np.concatenate(joints), np.concatenate(verts)
 
 
+# ---------------------------------------------------------------- Lissom Motion Refine (the cleanup step)
+def is_lissom(folder) -> bool:
+    return bool(folder) and (Path(folder) / "core" / "pipeline.py").is_file() and (Path(folder) / "core" / "feet.py").is_file()
+
+
+def find_lissom(saved=None):
+    """The Lissom Motion Refine program folder: the given one, VIVO_LISSOM_DIR, or one found next to this engine
+    (a source checkout, a git one first, or the app folder of an unpacked release). None if there is none."""
+    for c in (saved, os.environ.get("VIVO_LISSOM_DIR")):
+        if is_lissom(c):
+            return Path(c).resolve()
+    found = []
+    base = ROOT.parent
+    for pattern in ("*", "*/*", "*/*/*"):
+        try:
+            found += [p for p in base.glob(pattern) if p.is_dir() and is_lissom(p)]
+        except OSError:
+            continue
+    if not found:
+        return None
+    return max(found, key=lambda p: ((p / ".git").exists(), (p / "core" / "pipeline.py").stat().st_mtime)).resolve()
+
+
+def load_lissom(folder):
+    """Lissom's numpy pipeline (core/pipeline.py) as a module, imported under its own package name."""
+    import importlib.util
+    import sys
+
+    core = Path(folder) / "core"
+    name = "lissom_core"
+    if name not in sys.modules:
+        spec = importlib.util.spec_from_file_location(name, core / "__init__.py", submodule_search_locations=[str(core)])
+        module = importlib.util.module_from_spec(spec)
+        sys.modules[name] = module
+        spec.loader.exec_module(module)
+    return importlib.import_module(name + ".pipeline")
+
+
+def motion_file(gdir) -> Path:
+    """The motion the later steps (3D view, overlay videos, export) use: cleaned by Lissom when that step ran."""
+    refined = Path(gdir) / "smplx_refined.npz"
+    return refined if refined.exists() else Path(gdir) / "smplx_result.npz"
+
+
+def motion_stamp(gdir) -> str:
+    """Which motion file the later steps would use now, and its version (time written)."""
+    f = motion_file(gdir)
+    return f"{f.name}:{f.stat().st_mtime_ns}" if f.exists() else ""
+
+
 def project(points, K):
     """points (F,N,3) camera coords, K (F,3,3) -> (F,N,2)."""
     p = np.einsum("fij,fnj->fni", K, points)

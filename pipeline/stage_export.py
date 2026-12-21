@@ -12,13 +12,20 @@ import numpy as np
 from scipy.spatial.transform import Rotation as R
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from common import aa_to_mat, full_pose_aa, make_smplx, smplx_forward  # noqa: E402
+from common import aa_to_mat, full_pose_aa, make_smplx, motion_file, smplx_forward  # noqa: E402
+
+BLENDER_SERIES = "3.6"  # the Blender all Character Studio tools use (Rigsmith AutoRig, Lissom, One Click Retarget)
+
 
 def find_blender():
-    """Blender for the FBX: the portable one "Setup Engine" put in engine\blender, else the newest installed one."""
+    """Blender for the FBX: BLENDER_EXE, the portable one "Setup Engine" put in engine\blender, an installed 3.6
+    (the one the other Character Studio tools use), else the newest installed one."""
+    import os
     import re
     import shutil
 
+    if os.environ.get("BLENDER_EXE") and Path(os.environ["BLENDER_EXE"]).is_file():
+        return Path(os.environ["BLENDER_EXE"])
     root = Path(__file__).resolve().parents[1]
     portable = sorted((root / "engine" / "blender").glob("*/blender.exe")) + sorted((root / "engine" / "blender").glob("blender.exe"))
     if portable:
@@ -27,8 +34,9 @@ def find_blender():
         Path(r"C:\Program Files\Blender Foundation").glob("Blender*/blender.exe"),
         key=lambda p: [int(x) for x in re.findall(r"\d+", p.parent.name)] or [0],
     )
-    if found:
-        return found[-1]
+    same = [p for p in found if p.parent.name.endswith(BLENDER_SERIES)]
+    if same or found:
+        return (same or found)[-1]
     return Path(shutil.which("blender") or "blender.exe")
 
 
@@ -124,7 +132,7 @@ def main():
 
     gdir = Path(args.gvhmr_dir).resolve()
     name = args.name or gdir.name
-    res = dict(np.load(gdir / "smplx_result.npz"))
+    res = dict(np.load(motion_file(gdir)))
     fps = float(res["fps"])
     keys = ["global_orient", "body_pose", "left_hand_pose", "right_hand_pose", "transl", "betas"]
     p = {k: res[f"global_{k}"] for k in keys}
@@ -158,6 +166,12 @@ def main():
     bvh = gdir / f"{name}.bvh"
     write_bvh(bvh, names, parents, offsets, root_pos, local, fps)
     print(f"[export] BVH -> {bvh}")
+    # the same animation in the skeleton-motion format shared with Lissom Motion Refine / Character Studio (metres)
+    import motion_format as MF
+
+    motion = gdir / f"{name}.motion.npz"
+    MF.save(motion, MF.from_local(names, parents, offsets / 100.0, root_pos / 100.0, local, fps))
+    print(f"[export] motion -> {motion}")
 
     if not args.no_fbx:
         if not BLENDER.exists():

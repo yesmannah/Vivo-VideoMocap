@@ -76,6 +76,7 @@ On an RTX 5060 Ti a 10-second clip of one person takes about 3 minutes; each ext
    - **Lens Focal Length**: the lens the video was shot with (phone 0.5x / 1x / 2x / 3x / 5x, 24 to 85 mm, or a custom
      value). The 3D depth and the walking distance depend on it; `Auto` guesses when you don't know.
    - **Feet on Floor**: on by default; turn off for videos where the person hardly touches the ground.
+   - **Clean Up (Lissom)**: on by default when Lissom Motion Refine is found: standing feet stay pinned, pops and jitter are removed (see How it works).
 4. **Extract Motion**. Progress and the time left are shown at the bottom left; the time estimate learns the speed of
    your PC. Steps already done are skipped when you extract again.
 5. Review: the video on the left, the 3D view on the right, one timeline for both.
@@ -105,7 +106,8 @@ video alone.
 | File | Contents |
 |---|---|
 | `<take>.fbx` / `<take>.bvh` | SMPL-X skeleton animation: 22 body + 30 finger joints, Y-up, centimetres |
-| `smplx_result.npz` | SMPL-X parameters (world and camera space) |
+| `smplx_result.npz` | SMPL-X parameters (world and camera space), as merged |
+| `smplx_refined.npz`, `refine_report.json` | the same after the Lissom cleanup, and its numbers (foot sliding, jitter, foot contacts) |
 | `final_overlay.mp4`, `final_compare.mp4`, `final_global.mp4` | Overlay videos (command line, without `--no_render`) |
 
 Takes are stored in `outputs\<take>\` in the program folder.
@@ -122,7 +124,10 @@ engine\env\python.exe pipeline\run_all.py --video D:\clips\take01.mp4 --people 2
 | `--f_mm 24` | 35 mm-equivalent focal length of the lens (iPhone 1x is about 24) |
 | `--start 12.5 --end 20` | only this part of the video, in seconds |
 | `--floor once` | one floor height for the whole take instead of following planted feet |
-| `--force wilor` | redo from this step (`gvhmr`, `wilor`, `merge`, `scene`, `render`, `export`) |
+| `--force wilor` | redo from this step (`gvhmr`, `wilor`, `merge`, `refine`, `scene`, `render`, `export`) |
+| `--refine on` / `off` | clean the body with Lissom Motion Refine (default `auto`: when Lissom is found) |
+| `--lissom_dir D:\lissom` | the Lissom Motion Refine folder (default: found next to this program's folder, or `VIVO_LISSOM_DIR`) |
+| `--refine_args "--smooth_s 0.15"` | fine-tune the cleanup (`--smooth_s`, `--no_footlock`, `--no_adapt`, `--save_motion`) |
 | `--no_render` | skip the overlay videos |
 | `--merge_args "--smooth_finger_sec 0.06"` | fine-tune the merge (`--smooth_finger_sec`, `--smooth_wrist_sec`, `--min_conf`, `--max_gap_sec`, `--wrist_weight`) |
 
@@ -132,8 +137,16 @@ engine\env\python.exe pipeline\run_all.py --video D:\clips\take01.mp4 --people 2
 video ─┬─ GVHMR : body pose + path through the world (SMPL-X), per person
        ├─ WiLoR : both hands (MANO), matched to the GVHMR wrists
        └─ merge : SMPL-X body + wrists + fingers → outlier rejection → gap filling → smoothing
+            → cleanup (Lissom Motion Refine: pops, jitter, foot lock; bone lengths and fingers kept)
             → floor from planted feet → 3D view → BVH → FBX (Blender)
 ```
+
+**Cleanup with Lissom Motion Refine.** When [Lissom Motion Refine](https://github.com/yesmannah/lissom-motion-refine)
+is on this PC (its source folder or an unpacked release next to this program's folder, or picked under
+Engine > Lissom Folder), *Clean Up (Lissom)* runs its numpy pipeline on the motion directly, with no FBX round trip:
+the SMPL-X motion goes to Lissom's skeleton format (`pipeline\motion_format.py`) and back. Feet that stand stay
+pinned, pops are repaired and jitter is filtered as strongly as the capture is noisy; the 3D view, the overlay, the
+videos and the FBX / BVH all show the cleaned motion. Turning it off goes back to the merged motion.
 
 The window program (PySide6 + OpenGL) is small; the AI runs in its own Python (`engine\env`) as a separate process,
 started by the window.

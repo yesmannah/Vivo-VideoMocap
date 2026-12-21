@@ -1,11 +1,11 @@
 """Stage 2: per-frame hand reconstruction with WiLoR, guided by GVHMR's body.
 
-For every frame we project GVHMR's wrists/elbows into the image, assign detected hand boxes
-to the left/right arm by proximity (more robust than trusting the detector's L/R label),
-then run WiLoR with the decided side. Results are stored in the TRUE side's convention
+For every frame we project GVHMR's wrists/elbows of every person in view into the image and assign the detected
+hand boxes to the arms by proximity, for all people at once so that no box goes to two people (more robust than
+trusting the detector's L/R label), then run WiLoR with the decided side. Results are stored in the TRUE side's convention
 (left hands un-mirrored) in camera coordinates.
 
-Output: <out_dir>/hands_raw.npz
+Output: <gvhmr_dir>/hands_raw.npz for each person
 """
 import argparse
 import os
@@ -33,30 +33,26 @@ def predicted_hand_centers(joints2d):
     return out
 
 
-def assign(boxes, confs, centers, scale, max_cost):
-    """Pick at most one box per side. Returns {side: box_index}."""
-    if len(boxes) == 0:
+def assign(boxes, confs, slots, max_cost):
+    """Give each hand box to at most one arm, over all people at once.
+
+    slots: [(key, centre (2,), scale)] for every arm of every person in view on this frame. A box closer to another
+    person's arm cannot be taken by this one: the choice is made for all arms together (least total cost, an arm left
+    empty costs max_cost). Returns {key: box index}."""
+    if len(boxes) == 0 or not slots:
         return {}
+    from scipy.optimize import linear_sum_assignment
+
+    big = 1e6
     bc = (boxes[:, :2] + boxes[:, 2:4]) / 2
-    cost = {s: np.linalg.norm(bc - centers[s], axis=1) / scale for s in ("left", "right")}
-    best, best_score = {}, np.inf
-    n = len(boxes)
-    # brute force over (left, right) choices including "none"
-    for li in [-1] + list(range(n)):
-        for ri in [-1] + list(range(n)):
-            if li >= 0 and li == ri:
-                continue
-            score, ok = 0.0, True
-            for s, i in (("left", li), ("right", ri)):
-                if i < 0:
-                    score += max_cost  # penalty for leaving a side empty
-                elif cost[s][i] > max_cost:
-                    ok = False
-                else:
-                    score += cost[s][i] - 0.1 * confs[i]
-            if ok and score < best_score:
-                best_score, best = score, {s: i for s, i in (("left", li), ("right", ri)) if i >= 0}
-    return best
+    n, m = len(boxes), len(slots)
+    C = np.full((m, n + m), big)
+    for r, (_, centre, scale) in enumerate(slots):
+        d = np.linalg.norm(bc - centre, axis=1) / scale
+        C[r, :n] = np.where(d <= max_cost, d - 0.1 * confs, big)
+        C[r, n + r] = max_cost  # leave this arm empty
+    rows, cols = linear_sum_assignment(C)
+    return {slots[r][0]: int(c) for r, c in zip(rows, cols) if c < n and C[r, c] < big}
 
 
 def load_wilor_model(checkpoint_path, cfg_path):
@@ -82,27 +78,35 @@ def load_wilor_model(checkpoint_path, cfg_path):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--gvhmr_dir", required=True, help="GVHMR output dir (has hmr4d_results.pt, 0_input_video.mp4)")
-    ap.add_argument("--video", default=None, help="defaults to <gvhmr_dir>/0_input_video.mp4")
+    ap.add_argument("--gvhmr_dir", required=True, nargs="+",
+                    help="GVHMR output dir of each person of the take (has hmr4d_results.pt); all are done together")
+    ap.add_argument("--video", default=None, help="defaults to <first gvhmr_dir>/0_input_video.mp4")
     ap.add_argument("--det_conf", type=float, default=0.25)
     ap.add_argument("--max_cost", type=float, default=0.9, help="max box distance / shoulder width")
     ap.add_argument("--rescale", type=float, default=2.0)
     ap.add_argument("--batch", type=int, default=32)
     args = ap.parse_args()
 
-    gdir = Path(args.gvhmr_dir).resolve()
-    video = Path(args.video).resolve() if args.video else gdir / "0_input_video.mp4"
+    gdirs = [Path(d).resolve() for d in args.gvhmr_dir]
+    video = Path(args.video).resolve() if args.video else gdirs[0] / "0_input_video.mp4"
     dev = "cuda"
 
-    # --- body joints in image space from GVHMR (camera frame)
-    _, incam, K = load_gvhmr(gdir)
+    # --- every person's arms in image space from GVHMR (camera frame), and the frames each person is in view
     body = make_smplx(dev)
-    joints_c, _ = smplx_forward(body, incam, dev)
-    j2d = project(joints_c, K)
-    centers = predicted_hand_centers(j2d)
-    shoulder_w = np.linalg.norm(j2d[:, L_SHOULDER] - j2d[:, R_SHOULDER], axis=1)
-    scale = np.maximum(shoulder_w, 1e-3 * np.linalg.norm(K[:, :2, 2], axis=1) + 20)
-    F = joints_c.shape[0]
+    people = []
+    for gdir in gdirs:
+        _, incam, K = load_gvhmr(gdir)
+        joints_c, _ = smplx_forward(body, incam, dev)
+        j2d = project(joints_c, K)
+        Fp = joints_c.shape[0]
+        track = gdir / "track.npz"
+        present = np.load(track)["present"][:Fp] if track.exists() else np.ones(Fp, bool)
+        present = np.concatenate([present, np.zeros(Fp - len(present), bool)]) if len(present) < Fp else present
+        shoulder_w = np.linalg.norm(j2d[:, L_SHOULDER] - j2d[:, R_SHOULDER], axis=1)
+        people.append(dict(dir=gdir, F=Fp, centers=predicted_hand_centers(j2d), present=present,
+                           scale=np.maximum(shoulder_w, 1e-3 * np.linalg.norm(K[:, :2, 2], axis=1) + 20)))
+    del body
+    F = max(p["F"] for p in people)
 
     # --- WiLoR (its config uses relative paths)
     os.chdir(WILOR_DIR)
@@ -116,11 +120,14 @@ def main():
     model = model.to(dev).eval()
     detector = YOLO("./pretrained_models/detector.pt")
 
-    res = {s: dict(
-        valid=np.zeros(F, bool), conf=np.zeros(F), box=np.zeros((F, 4)),
-        global_orient=np.zeros((F, 3, 3)), hand_pose=np.zeros((F, 15, 3, 3)), betas=np.zeros((F, 10)),
-        cam_t=np.zeros((F, 3)), kp2d=np.zeros((F, 21, 2)), focal=np.zeros(F),
-    ) for s in ("left", "right")}
+    def empty(Fp):
+        return {s: dict(
+            valid=np.zeros(Fp, bool), conf=np.zeros(Fp), box=np.zeros((Fp, 4)),
+            global_orient=np.zeros((Fp, 3, 3)), hand_pose=np.zeros((Fp, 15, 3, 3)), betas=np.zeros((Fp, 10)),
+            cam_t=np.zeros((Fp, 3)), kp2d=np.zeros((Fp, 21, 2)), focal=np.zeros(Fp),
+        ) for s in ("left", "right")}
+
+    results = [empty(p["F"]) for p in people]
 
     cap = cv2.VideoCapture(str(video))
     n_video = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
@@ -128,21 +135,14 @@ def main():
         print(f"[warn] video frames {n_video} != GVHMR frames {F}; using min")
     F_use = min(F, n_video) if n_video > 0 else F
 
-    pending = []  # (frame_idx, side, img, box, conf)
+    # Only the network input (a small crop) is kept until the batch runs, never the frame itself: with 4K video a
+    # frame is 25 MB and a batch spans many frames.
+    pending = []  # (person, frame_idx, side, crop item, box, conf)
 
     def flush():
-        if not pending:
-            return
-        # group by frame image is costly; run dataset per item (crop only) and batch the network
-        items, meta = [], []
-        for fi, side, img, box, conf in pending:
-            ds = ViTDetDataset(cfg, img, box[None], np.array([1.0 if side == "right" else 0.0]),
-                               rescale_factor=args.rescale)
-            items.append(ds[0])
-            meta.append((fi, side, box, conf))
-        for s in range(0, len(items), args.batch):
-            chunk = items[s:s + args.batch]
-            batch = {k: torch.stack([torch.as_tensor(it[k]) for it in chunk]) for k in chunk[0]}
+        for s in range(0, len(pending), args.batch):
+            chunk = pending[s:s + args.batch]
+            batch = {k: torch.stack([torch.as_tensor(it[3][k]) for it in chunk]) for k in chunk[0][3]}
             batch = recursive_to(batch, dev)
             with torch.no_grad():
                 out = model(batch)
@@ -158,7 +158,7 @@ def main():
             be = out["pred_mano_params"]["betas"].reshape(-1, 10).cpu().numpy()
             kp3d = out["pred_keypoints_3d"].cpu().numpy()
             for b in range(len(chunk)):
-                fi, side, box, conf = meta[s + b]
+                pi, fi, side, _, box, conf = chunk[b]
                 g, h, k3 = go[b], hp[b], kp3d[b].copy()
                 if side == "left":  # un-mirror into the true left-hand convention
                     g, h = mirror_mat(g), mirror_mat(h)
@@ -167,7 +167,7 @@ def main():
                 f_ = float(focal[b])
                 c = img_size[b].cpu().numpy() / 2
                 kp = p[:, :2] / p[:, 2:3] * f_ + c
-                r = res[side]
+                r = results[pi][side]
                 r["valid"][fi], r["conf"][fi], r["box"][fi] = True, conf, box[:4]
                 r["global_orient"][fi], r["hand_pose"][fi], r["betas"][fi] = g, h, be[b]
                 r["cam_t"][fi], r["kp2d"][fi], r["focal"][fi] = cam_t[b], kp, f_
@@ -177,26 +177,32 @@ def main():
         ok, img = cap.read()
         if not ok:
             break
+        slots = [((pi, side), p["centers"][side][fi], p["scale"][fi])
+                 for pi, p in enumerate(people) if fi < p["F"] and p["present"][fi] for side in ("left", "right")]
+        if not slots:
+            continue
         det = detector(img, conf=args.det_conf, verbose=False)[0]
         if len(det.boxes) == 0:
             continue
         boxes = det.boxes.xyxy.cpu().numpy()
         confs = det.boxes.conf.cpu().numpy()
-        pick = assign(boxes, confs, {s: centers[s][fi] for s in centers}, scale[fi], args.max_cost)
-        for side, i in pick.items():
-            pending.append((fi, side, img, boxes[i], float(confs[i])))
+        for (pi, side), i in assign(boxes, confs, slots, args.max_cost).items():
+            ds = ViTDetDataset(cfg, img, boxes[i][None], np.array([1.0 if side == "right" else 0.0]),
+                               rescale_factor=args.rescale)
+            pending.append((pi, fi, side, ds[0], boxes[i], float(confs[i])))
         if len(pending) >= args.batch * 4:
             flush()
     flush()
     cap.release()
 
-    out = {"num_frames": F}
-    for s in ("left", "right"):
-        for k, v in res[s].items():
-            out[f"{s}_{k}"] = v
-        print(f"[WiLoR] {s} hand detected in {res[s]['valid'].sum()}/{F} frames")
-    np.savez_compressed(gdir / "hands_raw.npz", **out)
-    print(f"[WiLoR] saved {gdir / 'hands_raw.npz'}")
+    for p, res in zip(people, results):
+        out = {"num_frames": p["F"]}
+        for s in ("left", "right"):
+            for k, v in res[s].items():
+                out[f"{s}_{k}"] = v
+            print(f"[WiLoR] {p['dir'].name}: {s} hand detected in {res[s]['valid'].sum()}/{p['F']} frames")
+        np.savez_compressed(p["dir"] / "hands_raw.npz", **out)
+        print(f"[WiLoR] saved {p['dir'] / 'hands_raw.npz'}")
 
 
 if __name__ == "__main__":

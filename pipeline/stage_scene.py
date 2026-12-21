@@ -15,14 +15,14 @@ from pathlib import Path
 import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from common import aa_to_mat, full_pose_aa, make_smplx, mat_to_aa, smplx_forward, video_fps  # noqa: E402
+from common import aa_to_mat, full_pose_aa, make_smplx, mat_to_aa, motion_file, motion_stamp, smplx_forward, video_fps  # noqa: E402
 
 SCENE_VERSION = 4  # 3: per-frame floor; 4: floor from foot contacts (long jumps kept), optional
 KEYS = ["global_orient", "body_pose", "left_hand_pose", "right_hand_pose", "transl", "betas"]
 
 
 def load_person(gdir):
-    res = dict(np.load(gdir / "smplx_result.npz"))
+    res = dict(np.load(motion_file(gdir)))
     pw = {k: res[f"global_{k}"] for k in KEYS}
     pc = {k: res[f"incam_{k}"] for k in KEYS}
     track = gdir / "track.npz"
@@ -232,6 +232,7 @@ def main():
         K=res["K"].astype(np.float32),
         present=present.astype(bool),
         floor_mode=np.array(args.floor),
+        motion_stamp=np.array(motion_stamp(gdir)),  # which motion (merged or cleaned, and when) the scene shows
     )
     hp = gdir / "hands_raw.npz"
     if hp.exists():

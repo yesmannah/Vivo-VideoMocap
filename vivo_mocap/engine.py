@@ -12,11 +12,12 @@ from pathlib import Path
 
 RUN_ALL = Path("pipeline") / "run_all.py"
 EXPORT = Path("pipeline") / "stage_export.py"
-STAGES = ["gvhmr", "wilor", "merge", "scene", "render", "export"]
+STAGES = ["gvhmr", "wilor", "merge", "refine", "scene", "render", "export"]
 STAGE_LABELS = {
     "gvhmr": "Body motion (GVHMR)",
     "wilor": "Hands and fingers (WiLoR)",
     "merge": "Merge and smoothing",
+    "refine": "Cleanup (Lissom: feet, pops, jitter)",
     "scene": "Preparing the 3D view",
     "render": "Overlay videos",
     "export": "BVH / FBX export",
@@ -29,7 +30,7 @@ RUN_PEOPLE_RE = re.compile(r"^\[run\] people: (\d+)")
 REMAINING_RE = re.compile(r"<((?:\d+:)?\d+:\d+)[,\]]")
 # rough cost of each step on a first run: (seconds per frame per person, seconds per person). The window learns the
 # real numbers of this PC from every run and keeps them.
-STAGE_COST = {"gvhmr": (0.09, 25.0), "wilor": (0.07, 15.0), "merge": (0.004, 8.0), "scene": (0.002, 8.0),
+STAGE_COST = {"gvhmr": (0.09, 25.0), "wilor": (0.07, 15.0), "merge": (0.004, 8.0), "refine": (0.004, 6.0), "scene": (0.002, 8.0),
               "render": (0.06, 10.0), "export": (0.002, 12.0)}
 PERCENT_RE = re.compile(r"(\d{1,3})%\|")
 
@@ -114,6 +115,30 @@ def process_env(python: str) -> dict:
     return env
 
 
+def is_lissom(folder: str | Path | None) -> bool:
+    """A Lissom Motion Refine program folder (source checkout or the app folder of a release)."""
+    return bool(folder) and (Path(folder) / "core" / "pipeline.py").is_file() and (Path(folder) / "core" / "feet.py").is_file()
+
+
+def find_lissom(engine: str | None, saved: str | None = None) -> str:
+    """The saved Lissom folder, VIVO_LISSOM_DIR, or one next to the engine folder (as the engine looks for it)."""
+    for c in (saved, os.environ.get("VIVO_LISSOM_DIR")):
+        if is_lissom(c):
+            return str(Path(c).resolve())
+    if not engine:
+        return ""
+    found = []
+    for pattern in ("*", "*/*", "*/*/*"):
+        try:
+            found += [p for p in Path(engine).resolve().parent.glob(pattern) if p.is_dir() and is_lissom(p)]
+        except OSError:
+            continue
+    if not found:
+        return ""
+    best = max(found, key=lambda p: ((p / ".git").exists(), (p / "core" / "pipeline.py").stat().st_mtime))
+    return str(best.resolve())
+
+
 def extract_args(engine: str, video: str, options: dict, force: str | None = None) -> list[str]:
     args = [str(Path(engine) / RUN_ALL), "--video", video]
     if options.get("people", 1) > 1:
@@ -126,6 +151,10 @@ def extract_args(engine: str, video: str, options: dict, force: str | None = Non
         args.append("--no_export")
     if options.get("floor", "contact") != "contact":
         args += ["--floor", options["floor"]]
+    if options.get("refine") and options.get("lissom_dir"):
+        args += ["--refine", "on", "--lissom_dir", options["lissom_dir"]]
+    else:
+        args += ["--refine", "off"]
     merge = []
     for key in ("smooth_body_sec", "smooth_wrist_sec", "smooth_finger_sec", "max_gap_sec", "min_conf"):
         if key in options:

@@ -343,6 +343,8 @@ class MainWindow(QMainWindow):
 
         self.engine_edit.setText(engine.find_engine(self.settings.value("engine", "")))
         self.python_edit.setText(engine.find_python(self.settings.value("python", "")))
+        self.lissom_edit.setText(engine.find_lissom(self.engine_edit.text().strip(), self.settings.value("lissom", "")))
+        self.check_lissom()
         self.check_engine()
         self.refresh_takes()
         self.range_changed()
@@ -483,6 +485,13 @@ class MainWindow(QMainWindow):
                     "body (jumps and lifted feet are kept). Turn off for people who barely touch the ground "
                     "(wires, hanging, trampoline): then the floor height is set once for the whole take. "
                     "Changing it on a finished take only redoes the last steps (seconds).")
+        self.refine_box = QCheckBox()
+        self.refine_box.setChecked(self.settings.value("refine", "true") == "true")
+        ext.add_row("Clean Up (Lissom)", self.refine_box,
+                    "Run the body motion through Lissom Motion Refine: feet that stand stay pinned (no sliding), single-frame "
+                    "pops are repaired and jitter is filtered as strongly as the capture is noisy. Bone lengths and "
+                    "fingers are kept. Needs Lissom Motion Refine (Engine > Lissom Folder). "
+                    "Changing it on a finished take only redoes the last steps (seconds).")
         self.export_box = QCheckBox()
         self.export_box.setChecked(self.settings.value("auto_export", "true") == "true")
         ext.add_row("Write FBX / BVH", self.export_box, "Write <take>.fbx and <take>.bvh (person 2: <take>_p2 ...) into the take folder when extraction finishes.")
@@ -546,7 +555,20 @@ class MainWindow(QMainWindow):
         pick_python.clicked.connect(self.browse_python)
         python_row.addWidget(pick_python)
         eng.add_row("Engine Python", python_row, "python.exe of the engine environment: engine\\env\\python.exe, made by Setup Engine.", stretch=True)
+        self.lissom_edit = QLineEdit()
+        self.lissom_edit.editingFinished.connect(self.check_lissom)
+        lissom_row = QHBoxLayout()
+        lissom_row.setSpacing(4)
+        lissom_row.addWidget(self.lissom_edit, 1)
+        pick_lissom = QPushButton("...")
+        pick_lissom.setObjectName("small")
+        pick_lissom.setFixedWidth(34)
+        pick_lissom.clicked.connect(self.browse_lissom)
+        lissom_row.addWidget(pick_lissom)
+        eng.add_row("Lissom Folder", lissom_row, "The Lissom Motion Refine folder (its source folder, or the app folder of an "
+                    "unpacked release) used by Clean Up. Found by itself when it sits next to this program's folder.", stretch=True)
         self.engine_status = eng.add_note("")
+        self.lissom_status = eng.add_note("")
         dl.addWidget(eng)
         dl.addStretch(1)
 
@@ -855,6 +877,26 @@ class MainWindow(QMainWindow):
         self.update_buttons()
         return not problems
 
+    def check_lissom(self) -> bool:
+        folder = self.lissom_edit.text().strip()
+        ok = engine.is_lissom(folder)
+        if ok:
+            self.settings.setValue("lissom", folder)
+            self.lissom_status.setText("Lissom Motion Refine found: Clean Up is available.")
+            self.lissom_status.setStyleSheet("color: #5ec26a;")
+        else:
+            self.lissom_status.setText("Lissom Motion Refine not found: Clean Up is off. Pick its folder above "
+                                       "(the one with core\\pipeline.py).")
+            self.lissom_status.setStyleSheet("color: #f0a030;")
+        self.refine_box.setEnabled(ok)
+        return ok
+
+    def browse_lissom(self) -> None:
+        folder = QFileDialog.getExistingDirectory(self, "Lissom Motion Refine folder", self.lissom_edit.text())
+        if folder:
+            self.lissom_edit.setText(folder)
+            self.check_lissom()
+
     def browse_engine(self) -> None:
         folder = QFileDialog.getExistingDirectory(self, "Vivo_VideoMocap engine folder", self.engine_edit.text())
         if folder:
@@ -899,6 +941,9 @@ class MainWindow(QMainWindow):
         opts["render"] = self.render_box.isChecked()
         opts["export"] = self.export_box.isChecked()
         opts["floor"] = "contact" if self.floor_box.isChecked() else "once"
+        lissom = self.lissom_edit.text().strip()
+        opts["refine"] = self.refine_box.isChecked() and engine.is_lissom(lissom)
+        opts["lissom_dir"] = lissom
         return opts
 
     def save_options(self) -> None:
@@ -912,6 +957,7 @@ class MainWindow(QMainWindow):
         self.settings.setValue("render", "true" if self.render_box.isChecked() else "false")
         self.settings.setValue("auto_export", "true" if self.export_box.isChecked() else "false")
         self.settings.setValue("feet_on_floor", "true" if self.floor_box.isChecked() else "false")
+        self.settings.setValue("refine", "true" if self.refine_box.isChecked() else "false")
         self.settings.setValue("opacity", self.opacity_slider.value())
 
     # ================================================================== video / takes
@@ -1371,7 +1417,9 @@ class MainWindow(QMainWindow):
         self.progress_base = ""
         self.job = None
         if kind == "extract":
-            plan = [st for st in engine.STAGES if not (st == "render" and "--no_render" in args) and not (st == "export" and "--no_export" in args)]
+            off = {"render": "--no_render" in args, "export": "--no_export" in args,
+                   "refine": "--refine" in args and args[args.index("--refine") + 1] == "off"}
+            plan = [st for st in engine.STAGES if not off.get(st, False)]
             requested = int(args[args.index("--people") + 1]) if "--people" in args else 1
             self.job = {"plan": plan, "requested": requested, "frames": None, "people": None, "stage": None, "state": None,
                         "start": None, "bar": None, "done": set()}
@@ -1599,7 +1647,7 @@ class MainWindow(QMainWindow):
         files = []
         for actor in take.people:
             base = take.name if actor.index == 0 else f"{take.name}_p{actor.index + 1}"
-            files += [actor.folder / f"{base}.fbx", actor.folder / f"{base}.bvh"]
+            files += [actor.folder / f"{base}.fbx", actor.folder / f"{base}.bvh", actor.folder / f"{base}.motion.npz"]
         return files
 
     def export(self) -> None:

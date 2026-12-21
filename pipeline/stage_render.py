@@ -17,7 +17,7 @@ import torch
 from tqdm import tqdm
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from common import GVHMR_DIR, make_smplx, smplx_forward  # noqa: E402
+from common import GVHMR_DIR, make_smplx, motion_file, smplx_forward  # noqa: E402
 
 os.chdir(GVHMR_DIR)
 sys.path.insert(0, str(GVHMR_DIR))
@@ -43,7 +43,7 @@ def main():
     args = ap.parse_args()
 
     gdir = Path(args.gvhmr_dir).resolve()
-    res = dict(np.load(gdir / "smplx_result.npz"))
+    res = dict(np.load(motion_file(gdir)))
     from fractions import Fraction
 
     fps = Fraction(float(res["fps"])).limit_denominator(1001)  # e.g. 30000/1001; PyAV can't take long floats

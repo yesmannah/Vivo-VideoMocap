@@ -191,7 +191,7 @@ def main():
             if old.shape != boxes.shape or np.abs(old - boxes).mean() > 2.0:
                 print(f"[gvhmr] person {i + 1} changed; redoing it")
                 for f in [result, pdir / "preprocess" / "vitpose.pt", pdir / "preprocess" / "vit_features.pt",
-                          pdir / "smplx_result.npz", pdir / "hands_raw.npz", pdir / "vivo_scene.npz"]:
+                          pdir / "smplx_result.npz", pdir / "smplx_refined.npz", pdir / "hands_raw.npz", pdir / "vivo_scene.npz"]:
                     f.unlink(missing_ok=True)
         if args.force:
             for f in [result, pdir / "preprocess" / "vitpose.pt", pdir / "preprocess" / "vit_features.pt"]:

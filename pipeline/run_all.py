@@ -1,4 +1,4 @@
-"""Video -> GVHMR (body) -> WiLoR (hands) -> merge/smooth -> overlay videos -> BVH/FBX.
+"""Video -> GVHMR (body) -> WiLoR (hands) -> merge/smooth -> Lissom cleanup -> overlay videos -> BVH/FBX.
 
 Usage (mocap env):
   python pipeline/run_all.py --video videos/take01.mp4
@@ -14,7 +14,7 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
-from common import ROOT, copy_is_current, video_fps  # noqa: E402
+from common import ROOT, copy_is_current, find_lissom, motion_stamp, video_fps  # noqa: E402
 from stage_scene import SCENE_VERSION  # noqa: E402
 
 import numpy as np  # noqa: E402
@@ -24,7 +24,8 @@ PY = sys.executable
 _env = Path(PY).parent
 os.environ["PATH"] = os.pathsep.join([str(_env / "Library" / "bin"), str(_env / "Scripts"), str(_env), os.environ.get("PATH", "")])
 PEOPLE_FILE = "people.json"
-STAGES = ["gvhmr", "wilor", "merge", "scene", "render", "export"]
+STAGES = ["gvhmr", "wilor", "merge", "refine", "scene", "render", "export"]
+REFINE_FILES = ("smplx_refined.npz", "refine_report.json")
 
 
 def run(cmd, cwd=None):
@@ -81,6 +82,10 @@ def main():
     ap.add_argument("--no_render", action="store_true", help="skip the overlay videos (the app draws its own overlay)")
     ap.add_argument("--no_export", action="store_true", help="skip BVH/FBX export")
     ap.add_argument("--merge_args", default="", help='extra args for stage_merge, e.g. "--smooth_finger_sec 0.06"')
+    ap.add_argument("--refine", choices=["auto", "on", "off"], default="auto",
+                    help="clean the body with Lissom Motion Refine (foot lock, pops, jitter); auto: when Lissom is found")
+    ap.add_argument("--lissom_dir", default=None, help="Lissom Motion Refine folder (default: found next to this engine)")
+    ap.add_argument("--refine_args", default="", help='extra args for stage_refine, e.g. "--smooth_s 0.15"')
     args = ap.parse_args()
 
     video = Path(args.video).resolve()
@@ -156,12 +161,70 @@ def main():
                 old = True
             if old:
                 print(f"[run] person {i + 1}: 3D scene made by an older version or other floor setting; redoing it", flush=True)
-                for f in (scene, d / f"{names[i]}.fbx", d / f"{names[i]}.bvh"):
+                for f in (scene, d / f"{names[i]}.fbx", d / f"{names[i]}.bvh", d / f"{names[i]}.motion.npz"):
                     f.unlink(missing_ok=True)
 
-    each("wilor", lambda i: "hands_raw.npz", lambda i, d: [PY, HERE / "stage_wilor.py", "--gvhmr_dir", d, "--video", video_copy])
+    # hands: one pass for all people together (each hand box goes to one person only), so when any person needs it,
+    # everyone's hands are redone and their merge with them
+    hands_todo = [i for i, d in enumerate(dirs) if STAGES.index("wilor") >= force_from or not (d / "hands_raw.npz").exists()]
+    print(f"[stage] wilor {STAGES.index('wilor') + 1}/{len(STAGES)} {'run' if hands_todo else 'skip'}", flush=True)
+    if hands_todo:
+        for i, d in enumerate(dirs):
+            if i not in hands_todo:
+                (d / "smplx_result.npz").unlink(missing_ok=True)
+        run([PY, HERE / "stage_wilor.py", "--video", video_copy, "--gvhmr_dir", *dirs])
     each("merge", lambda i: "smplx_result.npz",
          lambda i, d: [PY, HERE / "stage_merge.py", "--gvhmr_dir", d, "--fps", fps, *args.merge_args.split()])
+
+    # --- cleanup with Lissom Motion Refine
+    lissom = find_lissom(args.lissom_dir) if args.refine != "off" else None
+    if args.refine == "on" and lissom is None:
+        raise SystemExit("Lissom Motion Refine not found: give --lissom_dir, or set VIVO_LISSOM_DIR, or use --refine off")
+    if lissom is None:
+        print(f"[stage] refine {STAGES.index('refine') + 1}/{len(STAGES)} skip", flush=True)
+        for d in dirs:  # turned off: the later steps go back to the merged motion
+            for f in REFINE_FILES:
+                (d / f).unlink(missing_ok=True)
+    else:
+        settings = " ".join(args.refine_args.split())
+
+        def refine_current(d):
+            out, rep = d / REFINE_FILES[0], d / REFINE_FILES[1]
+            if not out.exists() or not rep.exists() or out.stat().st_mtime < (d / "smplx_result.npz").stat().st_mtime:
+                return False
+            try:
+                return json.loads(rep.read_text()).get("settings", "") == settings
+            except ValueError:
+                return False
+
+        for d in dirs:
+            if not refine_current(d):
+                (d / REFINE_FILES[0]).unlink(missing_ok=True)
+        each("refine", lambda i: REFINE_FILES[0],
+             lambda i, d: [PY, HERE / "stage_refine.py", "--gvhmr_dir", d, "--lissom_dir", lissom, "--settings", settings,
+                           *args.refine_args.split()])
+
+    # a scene, overlay or export made from another motion (cleanup turned on or off, or redone) is made again
+    for i, d in enumerate(dirs):
+        scene = d / "vivo_scene.npz"
+        if not scene.exists():
+            continue
+        try:
+            with np.load(scene) as z:
+                stamp = str(z["motion_stamp"]) if "motion_stamp" in z else None
+        except Exception:  # noqa: BLE001
+            stamp = ""
+        now = motion_stamp(d)
+        if stamp is None and now.startswith("smplx_result.npz"):
+            continue  # a scene from before the cleanup step existed, made from the merged motion
+        if stamp != now:
+            print(f"[run] person {i + 1}: the motion changed; redoing its 3D scene and export", flush=True)
+            stale = [scene, d / f"{names[i]}.fbx", d / f"{names[i]}.bvh", d / f"{names[i]}.motion.npz"]
+            if i == 0:
+                stale += [gdir / f for f in ("final_compare.mp4", "final_overlay.mp4", "final_global.mp4")]
+            for f in stale:
+                f.unlink(missing_ok=True)
+
     each("scene", lambda i: "vivo_scene.npz",
          lambda i, d: [PY, HERE / "stage_scene.py", "--gvhmr_dir", d, "--video", video_copy, "--ref_dir", dirs[0],
                       "--floor", args.floor])

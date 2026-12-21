@@ -2,7 +2,8 @@
 # Puts everything the extraction needs next to the program, in this folder:
 #   engine\conda   Miniforge (conda-forge), only used to make the environment below
 #   engine\env     Python 3.10 + torch (CUDA 12.8) + the packages of GVHMR and WiLoR, ffmpeg
-#   engine\blender portable Blender 4.2 LTS for the FBX export (skipped when Blender is installed)
+#   engine\blender portable Blender 3.6 LTS for the FBX export (skipped when Blender 3.6 is installed); the same
+#                  Blender as the other Character Studio tools (Rigsmith AutoRig, Lissom, One Click Retarget)
 #   GVHMR\, WiLoR\ the original sources of the two models (unchanged), with their downloaded weights
 # The SMPL-X and MANO models need a free sign-up on their sites, so they are not downloaded here: put the zip files
 # you downloaded (or the extracted files) into the "models" folder and run this again.
@@ -26,7 +27,7 @@ $GVHMR_COMMIT = "ee960bb6e2ea2d381aa97f08e9b71ef320b624b1"
 $WILOR_COMMIT = "fcb911312a38fa8badd30d9656a167485d61b8f9"
 $RELEASE = "https://github.com/yesmannah/Vivo-VideoMocap/releases/download/engine-deps"
 $PYTORCH3D_WHEEL = "pytorch3d-0.7.9-cp310-cp310-win_amd64.whl"
-$BLENDER_ZIP = "blender-4.2.23-windows-x64.zip"
+$BLENDER_ZIP = "blender-3.6.23-windows-x64.zip"
 
 function Step($text) { Write-Host ""; Write-Host "== $text" -ForegroundColor Cyan }
 function Done($text) { Write-Host "   $text" -ForegroundColor Green }
@@ -204,14 +205,14 @@ if ($missing.Count -eq 0) { Done "SMPL-X and MANO ready" }
 
 # ---------------------------------------------------------------- 6. Blender (FBX export)
 Step "6/6  Blender for the FBX export"
-$installedBlender = Get-ChildItem "C:\Program Files\Blender Foundation" -Recurse -Filter blender.exe -ErrorAction SilentlyContinue | Select-Object -First 1
+$installedBlender = Get-ChildItem "C:\Program Files\Blender Foundation\Blender 3.6" -Filter blender.exe -ErrorAction SilentlyContinue | Select-Object -First 1
 $portable = Get-ChildItem (Join-Path $Engine "blender") -Recurse -Filter blender.exe -ErrorAction SilentlyContinue | Select-Object -First 1
 if ($portable) { Done "portable Blender: $($portable.FullName)" }
 elseif ($installedBlender) { Done "installed Blender: $($installedBlender.FullName)" }
 elseif ($NoBlender) { Warn "skipped (-NoBlender): BVH files are written, FBX files are not." }
 else {
     $bz = Join-Path $Downloads $BLENDER_ZIP
-    Get-File "https://download.blender.org/release/Blender4.2/$BLENDER_ZIP" $bz
+    Get-File "https://download.blender.org/release/Blender3.6/$BLENDER_ZIP" $bz
     Write-Host "   unpacking Blender ..."
     Expand-Archive -Path $bz -DestinationPath (Join-Path $Engine "blender")
     Done "portable Blender in engine\blender"
