@@ -5,6 +5,7 @@ separate process. This module finds that engine and builds its command lines.
 """
 from __future__ import annotations
 
+import importlib.util
 import os
 import re
 import sys
@@ -30,7 +31,7 @@ RUN_PEOPLE_RE = re.compile(r"^\[run\] people: (\d+)")
 REMAINING_RE = re.compile(r"<((?:\d+:)?\d+:\d+)[,\]]")
 # rough cost of each step on a first run: (seconds per frame per person, seconds per person). The window learns the
 # real numbers of this PC from every run and keeps them.
-STAGE_COST = {"gvhmr": (0.09, 25.0), "wilor": (0.07, 15.0), "merge": (0.004, 8.0), "refine": (0.004, 6.0), "scene": (0.002, 8.0),
+STAGE_COST = {"gvhmr": (0.065, 25.0), "wilor": (0.03, 15.0), "merge": (0.004, 8.0), "refine": (0.004, 6.0), "scene": (0.002, 8.0),
               "render": (0.06, 10.0), "export": (0.002, 12.0)}
 PERCENT_RE = re.compile(r"(\d{1,3})%\|")
 
@@ -151,6 +152,8 @@ def extract_args(engine: str, video: str, options: dict, force: str | None = Non
         args.append("--no_export")
     if options.get("floor", "contact") != "contact":
         args += ["--floor", options["floor"]]
+    if options.get("level", "auto") != "auto":
+        args += ["--level", options["level"]]
     if options.get("refine") and options.get("lissom_dir"):
         args += ["--refine", "on", "--lissom_dir", options["lissom_dir"]]
     else:
@@ -168,6 +171,21 @@ def extract_args(engine: str, video: str, options: dict, force: str | None = Non
 
 def export_args(engine: str, take_folder: str, name: str, fbx: bool = True) -> list[str]:
     return [str(Path(engine) / EXPORT), "--gvhmr_dir", take_folder, "--name", name] + ([] if fbx else ["--no_fbx"])
+
+
+def take_name(engine: str, video: str, frames: int | None = None) -> str:
+    """The take a video belongs to, by the engine's own rule (pipeline/take_names.py)."""
+    path = Path(engine) / "pipeline" / "take_names.py"
+    module = _take_names.get(path)
+    if module is None:
+        spec = importlib.util.spec_from_file_location("vivo_take_names", path)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        _take_names[path] = module
+    return module.take_name(outputs_dir(engine), video, frames)
+
+
+_take_names: dict = {}
 
 
 def outputs_dir(engine: str) -> Path:

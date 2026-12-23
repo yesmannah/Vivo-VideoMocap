@@ -15,7 +15,9 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 from common import ROOT, copy_is_current, find_lissom, motion_stamp, video_fps  # noqa: E402
+from level import read_info  # noqa: E402
 from stage_scene import SCENE_VERSION  # noqa: E402
+from take_names import remember_source, take_name  # noqa: E402
 
 import numpy as np  # noqa: E402
 
@@ -50,7 +52,18 @@ def cut_range(video, start, end, clip_dir):
     if end is None or end - start < 0.2:
         raise SystemExit(f"range {start:.2f}-{end} s is empty (video is {duration:.2f} s)")
     clip_dir.mkdir(parents=True, exist_ok=True)
-    clip = clip_dir / f"{video.stem}_{range_label(start)}-{range_label(end)}.mp4"
+    base, number = f"{video.stem}_{range_label(start)}-{range_label(end)}", 1
+    size = video.stat().st_size
+    while True:  # another video with the same file name may have been cut at the same place: its clip is not this one's
+        clip = clip_dir / (f"{base}.mp4" if number == 1 else f"{base}_{number}.mp4")
+        note = clip.with_suffix(".json")
+        try:
+            if not clip.exists() or json.loads(note.read_text(encoding="utf-8"))["source_size"] == size:
+                break
+        except (OSError, ValueError, KeyError):  # a clip from before the note existed
+            if video_fps(clip)[2:] == (w, h):
+                break
+        number += 1
     if clip.exists():
         print(f"[run] range {start:.2f}-{end:.2f} s: using {clip.name}")
         return clip
@@ -62,6 +75,7 @@ def cut_range(video, start, end, clip_dir):
     if r.returncode != 0 or not tmp.exists():
         raise SystemExit("cutting the range failed (ffmpeg)")
     tmp.replace(clip)
+    note.write_text(json.dumps({"source": str(video), "source_size": size}), encoding="utf-8")
     return clip
 
 
@@ -74,6 +88,9 @@ def main():
     ap.add_argument("--f_mm", type=int, default=None, help="lens focal length (35mm equiv), improves accuracy if known")
     ap.add_argument("--floor", choices=["contact", "once"], default="contact",
                     help="contact: planted feet on the floor on every frame; once: GVHMR heights, one floor for the take")
+    ap.add_argument("--level", choices=["auto", "off"], default="auto",
+                    help="auto: one direction of gravity when the camera stands still, and a body lying still rests on "
+                         "the floor; off: as GVHMR sees it (e.g. someone lying on a sofa)")
     ap.add_argument("--start", type=float, default=None, help="capture only from this time (seconds)")
     ap.add_argument("--end", type=float, default=None, help="capture only up to this time (seconds)")
     ap.add_argument("--people", type=int, default=1, help="how many people to capture, biggest first")
@@ -92,10 +109,14 @@ def main():
     out_root = ROOT / "outputs"
     if args.start is not None or args.end is not None:
         video = cut_range(video, args.start, args.end, out_root / "_clips")
-    take = args.take_name or video.stem
-    name = args.name or take
-    gdir = out_root / take  # GVHMR names its folder after the video file
     fps, n, w, h = video_fps(video)
+    take = args.take_name or take_name(out_root, video, n)
+    if take != video.stem and not args.take_name:
+        print(f"[run] another video named {video.stem} was captured before; this one is saved as {take}", flush=True)
+    name = args.name or take
+    gdir = out_root / take
+    if not args.take_name:
+        remember_source(gdir, video)
     fps = args.fps or fps
     print(f"[run] {video.name}: {n} frames, {fps:.2f} fps, {w}x{h} -> {gdir}")
     print(f"[run] take: {take}", flush=True)
@@ -127,9 +148,7 @@ def main():
                  or not dirs or any(not (d / "hmr4d_results.pt").exists() for d in dirs[: args.people]))
     print(f"[stage] gvhmr 1/{len(STAGES)} {'run' if body_todo else 'skip'}", flush=True)
     if body_todo:
-        if take != video.stem:
-            raise SystemExit(f"--take_name {take} differs from the video name {video.stem}: the body stage would write elsewhere")
-        cmd = [PY, HERE / "stage_gvhmr.py", "--video", video, "--output_root", out_root, "--people", args.people]
+        cmd = [PY, HERE / "stage_gvhmr.py", "--video", video, "--output_root", out_root, "--take_name", take, "--people", args.people]
         if args.f_mm:
             cmd += ["--f_mm", args.f_mm]
         if args.force == "gvhmr":
@@ -173,8 +192,13 @@ def main():
             if i not in hands_todo:
                 (d / "smplx_result.npz").unlink(missing_ok=True)
         run([PY, HERE / "stage_wilor.py", "--video", video_copy, "--gvhmr_dir", *dirs])
+    # a motion merged with the other setting, or before there was one, is merged again
+    for i, d in enumerate(dirs):
+        if (d / "smplx_result.npz").exists() and read_info(d).get("level") != args.level:
+            print(f"[run] person {i + 1}: merged with another Lying on Floor setting; redoing it", flush=True)
+            (d / "smplx_result.npz").unlink()
     each("merge", lambda i: "smplx_result.npz",
-         lambda i, d: [PY, HERE / "stage_merge.py", "--gvhmr_dir", d, "--fps", fps, *args.merge_args.split()])
+         lambda i, d: [PY, HERE / "stage_merge.py", "--gvhmr_dir", d, "--fps", fps, "--level", args.level, *args.merge_args.split()])
 
     # --- cleanup with Lissom Motion Refine
     lissom = find_lissom(args.lissom_dir) if args.refine != "off" else None

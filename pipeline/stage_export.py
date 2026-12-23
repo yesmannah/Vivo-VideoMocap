@@ -14,12 +14,12 @@ from scipy.spatial.transform import Rotation as R
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from common import aa_to_mat, full_pose_aa, make_smplx, motion_file, smplx_forward  # noqa: E402
 
-BLENDER_SERIES = "3.6"  # the Blender all Character Studio tools use (Rigsmith AutoRig, Lissom, One Click Retarget)
+BLENDER_SERIES = "3.6"  # the Blender all Actorsmith Studio tools use (Rigsmith AutoRig, Lissom, One Click Retarget)
 
 
 def find_blender():
     """Blender for the FBX: BLENDER_EXE, the portable one "Setup Engine" put in engine\blender, an installed 3.6
-    (the one the other Character Studio tools use), else the newest installed one."""
+    (the one the other Actorsmith Studio tools use), else the newest installed one."""
     import os
     import re
     import shutil
@@ -114,11 +114,35 @@ bpy.ops.import_anim.bvh(filepath=bvh, global_scale=0.01, frame_start=1, use_fps_
                         axis_forward="-Z", axis_up="Y")
 arm = [o for o in scn.objects if o.type == "ARMATURE"][0]
 arm.name = "SMPLX_Skeleton"
-bpy.ops.export_scene.fbx(filepath=fbx, use_selection=False, object_types={"ARMATURE"},
-                         add_leaf_bones=False, bake_anim=True, bake_anim_use_all_actions=False,
-                         bake_anim_use_nla_strips=False, bake_anim_simplify_factor=0.0,
-                         primary_bone_axis="Y", secondary_bone_axis="X", axis_forward="-Z", axis_up="Y",
-                         apply_unit_scale=True, global_scale=1.0)
+first, last = arm.animation_data.action.frame_range
+scn.frame_start, scn.frame_end = int(round(first)), int(round(last))  # not one frame more
+print("FBX_FRAMES", scn.frame_start, scn.frame_end)
+
+class rest_pose_in_fbx:
+    # Blender's FBX writer stores the pose of the current frame. Without a mesh that is all a reader has to tell the
+    # rest pose from, so it would take the first frame of the motion for the T-pose. The animation is sampled before.
+    def __enter__(self):
+        from io_scene_fbx import export_fbx_bin as fbx_out
+        self.fbx_out, self.original = fbx_out, fbx_out.fbx_objects_elements
+        def in_rest_pose(root, scene_data):
+            arm.data.pose_position = "REST"
+            bpy.context.view_layer.update()
+            try:
+                return self.original(root, scene_data)
+            finally:
+                arm.data.pose_position = "POSE"
+                bpy.context.view_layer.update()
+        fbx_out.fbx_objects_elements = in_rest_pose
+    def __exit__(self, *_):
+        self.fbx_out.fbx_objects_elements = self.original
+        return False
+
+with rest_pose_in_fbx():
+    bpy.ops.export_scene.fbx(filepath=fbx, use_selection=False, object_types={"ARMATURE"},
+                             add_leaf_bones=False, bake_anim=True, bake_anim_use_all_actions=False,
+                             bake_anim_use_nla_strips=False, bake_anim_simplify_factor=0.0,
+                             primary_bone_axis="Y", secondary_bone_axis="X", axis_forward="-Z", axis_up="Y",
+                             apply_unit_scale=True, global_scale=1.0)
 print("FBX_OK", fbx)
 '''
 
@@ -166,11 +190,15 @@ def main():
     bvh = gdir / f"{name}.bvh"
     write_bvh(bvh, names, parents, offsets, root_pos, local, fps)
     print(f"[export] BVH -> {bvh}")
-    # the same animation in the skeleton-motion format shared with Lissom Motion Refine / Character Studio (metres)
+    # the same animation in the skeleton-motion format shared with Lissom Motion Refine / Actorsmith Studio (metres)
     import motion_format as MF
 
     motion = gdir / f"{name}.motion.npz"
-    MF.save(motion, MF.from_local(names, parents, offsets / 100.0, root_pos / 100.0, local, fps))
+    clip = MF.from_local(names, parents, offsets / 100.0, root_pos / 100.0, local, fps)
+    seen = None if "refined" in res else MF.arm_visibility(gdir, F)  # the cleanup here has made use of it already
+    if seen is not None:
+        clip["seen"] = seen[:, KEEP]
+    MF.save(motion, clip)
     print(f"[export] motion -> {motion}")
 
     if not args.no_fbx:

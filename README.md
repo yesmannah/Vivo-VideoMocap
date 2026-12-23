@@ -48,7 +48,7 @@ up to 10 people, shown next to the original video and exported as FBX / BVH.
 - About 20 GB of free disk space
 - Free accounts on the SMPL-X and MANO sites (for the body and hand models, see step 3)
 
-On an RTX 5060 Ti a 10-second clip of one person takes about 3 minutes; each extra person adds about the same again.
+On an RTX 5060 Ti a 10-second clip of one person takes a little over 1 minute and a 30-second one about 2.5 minutes; each extra person adds to that.
 
 ## Download and set up (Windows)
 
@@ -76,8 +76,9 @@ On an RTX 5060 Ti a 10-second clip of one person takes about 3 minutes; each ext
    - **Lens Focal Length**: the lens the video was shot with (phone 0.5x / 1x / 2x / 3x / 5x, 24 to 85 mm, or a custom
      value). The 3D depth and the walking distance depend on it; `Auto` guesses when you don't know.
    - **Feet on Floor**: on by default; turn off for videos where the person hardly touches the ground.
+   - **Lying on Floor**: on by default; turn off when someone lies on a sofa or a bed.
    - **Clean Up (Lissom)**: on by default when Lissom Motion Refine is found: standing feet stay pinned, pops and jitter are removed (see How it works).
-4. **Extract Motion**. Progress and the time left are shown at the bottom left; the time estimate learns the speed of
+4. **Extract Motion**. Progress and the time left are shown in the Progress panel at the bottom left; the time estimate learns the speed of
    your PC. Steps already done are skipped when you extract again.
 5. Review: the video on the left, the 3D view on the right, one timeline for both.
    - Video: `Mesh`, `Bones`, `Hand Points`, `Opacity`, `Video`; wheel to zoom at the cursor, drag to pan,
@@ -86,7 +87,8 @@ On an RTX 5060 Ti a 10-second clip of one person takes about 3 minutes; each ext
      there are several). `Trail`, `Camera` (where the video camera stood), `Follow` (camera follows the person).
      The layout list on the toolbar picks 1, 2, 3 or 4 panes; click the name in a pane's corner to change its view.
    - Timeline: first frame, reverse play, play, last frame; click anywhere on the line to jump there.
-     Keys: Space play / pause, ← → one frame, Home / End.
+     Keys: Space play / pause, ← → one frame, Home / End. Ctrl+Z undoes a change of a setting on the left, Ctrl+Shift+Z or Ctrl+Y redoes it (not takes or files).
+     **↺ Reset**: *Options Only* puts the options back to their defaults, *Video and Take Only* closes what is open, *Everything* does both. Takes and videos are not deleted.
 6. **Smoothing**: `Default`, `Smooth`, `Detailed` or `Custom`, then **Re-apply Smoothing** (only the later steps run
    again).
 7. **Export FBX / BVH** writes `<take>.fbx` and `<take>.bvh` (then `<take>_p2.fbx`, ... for more people) to a folder of
@@ -136,16 +138,31 @@ engine\env\python.exe pipeline\run_all.py --video D:\clips\take01.mp4 --people 2
 ```
 video ─┬─ GVHMR : body pose + path through the world (SMPL-X), per person
        ├─ WiLoR : both hands (MANO), matched to the GVHMR wrists
-       └─ merge : SMPL-X body + wrists + fingers → outlier rejection → gap filling → smoothing
+       └─ merge : arms onto the 2D keypoints → SMPL-X body + wrists + fingers → outlier rejection → gap filling → smoothing
             → cleanup (Lissom Motion Refine: pops, jitter, foot lock; bone lengths and fingers kept)
             → floor from planted feet → 3D view → BVH → FBX (Blender)
 ```
+
+**Falling and lying down.** GVHMR guesses the direction of gravity on every frame, and when someone falls the guess can
+turn by ten degrees or more, so the body leans out of the floor. When the background of the video stands still, the
+direction found while the person is upright is kept for the frames in which the body is down, and a body that lies still
+is turned the smallest amount that lets it rest on the floor (`pipeline\level.py`). Standing and walking are not changed,
+nor are videos with a moving camera or without upright frames. `run_all.py --level off` leaves it out.
+
+**Arms onto the video.** GVHMR's arms are plausible but often some centimetres beside the ones in the picture. The merge
+step turns the upper arms and forearms a little, and smoothly, onto the 2D keypoints (`pipeline\arm_fit.py`). Checked
+against the hand detector, which has no part in it, the wrists of a 10 s test clip went from 3.9 / 4.3 cm (left / right)
+off to 3.2 / 1.6 cm. How far an arm reaches towards the camera cannot be seen in one view and stays GVHMR's.
+`stage_merge.py --no_arm_fit` leaves it out. An arm that is covered for a moment follows its movement before and after
+(the 2D detector's confidence and whether a hand was found decide what counts as covered); in long or fast covered
+stretches it can still be 20 cm or more off.
 
 **Cleanup with Lissom Motion Refine.** When [Lissom Motion Refine](https://github.com/yesmannah/lissom-motion-refine)
 is on this PC (its source folder or an unpacked release next to this program's folder, or picked under
 Engine > Lissom Folder), *Clean Up (Lissom)* runs its numpy pipeline on the motion directly, with no FBX round trip:
 the SMPL-X motion goes to Lissom's skeleton format (`pipeline\motion_format.py`) and back. Feet that stand stay
-pinned, pops are repaired and jitter is filtered as strongly as the capture is noisy; the 3D view, the overlay, the
+pinned, pops are repaired, arms the camera hardly saw follow the movement before and after (from the keypoints'
+confidence), and jitter is filtered as strongly as the capture is noisy; the 3D view, the overlay, the
 videos and the FBX / BVH all show the cleaned motion. Turning it off goes back to the merged motion.
 
 The window program (PySide6 + OpenGL) is small; the AI runs in its own Python (`engine\env`) as a separate process,

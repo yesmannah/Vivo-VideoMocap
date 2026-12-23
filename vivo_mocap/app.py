@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import math
 import shutil
 import subprocess
 import sys
@@ -9,8 +10,37 @@ import time
 from pathlib import Path
 
 import numpy as np
-from PySide6.QtCore import QPointF, QProcess, QProcessEnvironment, QRectF, QSettings, Qt, QThread, QTimer, QUrl, Signal
-from PySide6.QtGui import QColor, QDesktopServices, QIcon, QKeySequence, QPainter, QPen, QPixmap, QShortcut, QTextCharFormat, QTextCursor
+from PySide6.QtCore import (
+    QEvent,
+    QObject,
+    QPointF,
+    QProcess,
+    QProcessEnvironment,
+    QRect,
+    QRectF,
+    QSettings,
+    QSize,
+    Qt,
+    QThread,
+    QTimer,
+    QUrl,
+    Signal,
+)
+from PySide6.QtGui import (
+    QColor,
+    QDesktopServices,
+    QFont,
+    QIcon,
+    QKeySequence,
+    QPainter,
+    QPen,
+    QPixmap,
+    QPolygonF,
+    QShortcut,
+    QTextBlockFormat,
+    QTextCharFormat,
+    QTextCursor,
+)
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QAbstractSpinBox,
@@ -29,7 +59,6 @@ from PySide6.QtWidgets import (
     QMainWindow,
     QMenu,
     QMessageBox,
-    QPlainTextEdit,
     QProgressBar,
     QPushButton,
     QScrollArea,
@@ -37,13 +66,15 @@ from PySide6.QtWidgets import (
     QSlider,
     QSpinBox,
     QSplitter,
+    QTextEdit,
     QToolButton,
     QVBoxLayout,
     QWidget,
 )
 
-from . import __version__, engine, theme
+from . import __version__, bar_icons, engine, studio_link, theme
 from .gl import configure_surface_format
+from .history import History
 from .scene import PEOPLE_FILE, SCENE_FILE, Take, find_takes
 from .videoview import VideoReader, VideoView
 from .viewport import LAYOUTS as VIEW_LAYOUTS, Viewport
@@ -53,7 +84,7 @@ MAX_PEOPLE = 10
 VIDEO_ITEM = "video:"  # Takes list entries that are an opened, not yet extracted video
 VIDEO_EXTS = {".mp4", ".mov", ".avi", ".mkv", ".m4v", ".webm"}
 ASSETS = Path(__file__).resolve().parent / "assets"
-SPEEDS = [("0.25x", 0.25), ("0.5x", 0.5), ("1x", 1.0), ("2x", 2.0)]
+SPEEDS = [("0.1x", 0.1), ("0.25x", 0.25), ("0.5x", 0.5), ("1x", 1.0), ("2x", 2.0)]
 # 35 mm equivalent focal lengths people usually shoot with
 LENS_PRESETS = [
     ("Auto (estimate)", 0),
@@ -88,8 +119,6 @@ GAUGE_STYLE = (
 
 def transport_icon(kind: str, size: int = 32) -> QIcon:
     """White playback icons drawn as shapes (the ⏮ ⏭ characters come out as coloured emoji on Windows)."""
-    from PySide6.QtGui import QPolygonF
-
     pixmap = QPixmap(size, size)
     pixmap.fill(Qt.GlobalColor.transparent)
     painter = QPainter(pixmap)
@@ -108,12 +137,32 @@ def transport_icon(kind: str, size: int = 32) -> QIcon:
     elif kind == "pause":
         painter.drawRect(QRectF(10 * u, 8 * u, 4 * u, 16 * u))
         painter.drawRect(QRectF(18 * u, 8 * u, 4 * u, 16 * u))
+    elif kind == "back":
+        triangle(19, 9)
+        painter.drawRect(QRectF(21 * u, 8 * u, 2.5 * u, 16 * u))
+    elif kind == "next":
+        painter.drawRect(QRectF(8.5 * u, 8 * u, 2.5 * u, 16 * u))
+        triangle(13, 23)
     elif kind == "first":
         painter.drawRect(QRectF(8 * u, 8 * u, 3 * u, 16 * u))
         triangle(23, 11)
     elif kind == "last":
         triangle(9, 21)
         painter.drawRect(QRectF(21 * u, 8 * u, 3 * u, 16 * u))
+    painter.end()
+    return QIcon(pixmap)
+
+
+def fold_icon(shown: bool) -> QIcon:
+    """The arrow of a header that folds what is under it, as in the other programs."""
+    pixmap = QPixmap(56, 48)
+    pixmap.fill(Qt.GlobalColor.transparent)
+    painter = QPainter(pixmap)
+    painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+    painter.setPen(Qt.PenStyle.NoPen)
+    painter.setBrush(QColor("#c8c8c8"))
+    corners = ((10, 15), (38, 15), (24, 35)) if shown else ((15, 10), (15, 38), (35, 24))
+    painter.drawPolygon(QPolygonF([QPointF(x, y) for x, y in corners]))
     painter.end()
     return QIcon(pixmap)
 
@@ -190,10 +239,132 @@ class VideoOpener(QThread):
             self.opened.emit(self.ticket, None, str(error))
 
 
+class ProgressPanel(QWidget):
+    """What the program is doing, above the log: a header with the percentage, two lines of text and a bar.
+    It looks the same in Vivo VideoMocap, Lissom Motion Refine, Rigsmith AutoRig and One Click Retarget."""
+
+    COLOURS = {"ready": "#808080", "busy": "#9cc8ff", "ok": "#5ec26a", "error": "#ff6b6b"}
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.setObjectName("progressPanel")
+        self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground)
+        self.setFixedHeight(90)
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(0, 0, 0, 10)
+        layout.setSpacing(6)
+        head = QWidget()
+        head.setObjectName("logHeader")
+        head.setFixedHeight(28)
+        row = QHBoxLayout(head)
+        row.setContentsMargins(12, 0, 12, 0)
+        title = QLabel("Progress")
+        title.setObjectName("panelTitle")
+        self.percent = QLabel("")
+        self.percent.setObjectName("dim")
+        row.addWidget(title)
+        row.addStretch(1)
+        row.addWidget(self.percent)
+        layout.addWidget(head)
+        self.label = QLabel()
+        self.label.setWordWrap(True)  # a long step name must never make the window wider
+        self.label.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Ignored)
+        self.label.setContentsMargins(12, 0, 12, 0)
+        layout.addWidget(self.label, 1)
+        self.bar = QProgressBar()
+        self.bar.setRange(0, 1000)
+        self.bar.setTextVisible(False)
+        self.bar.setFixedHeight(8)
+        self.bar.setObjectName("progressBar")
+        self.bar.valueChanged.connect(lambda v: self.percent.setText(f"{v // 10}%" if v > 0 else ""))
+        holder = QHBoxLayout()
+        holder.setContentsMargins(12, 0, 12, 0)
+        holder.addWidget(self.bar)
+        layout.addLayout(holder)
+        self.say("Ready", "ready")
+
+    def say(self, text: str, kind: str = "busy") -> None:
+        self.label.setText(text)
+        self.label.setStyleSheet(f"color: {self.COLOURS[kind]};")
+
+
+class LogPanel(QWidget):
+    """The log under the left panel: a header that folds it, a Clear button, and one line per message with its time.
+    It looks the same in Vivo VideoMocap, Lissom Motion Refine, Rigsmith AutoRig and One Click Retarget."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(0)
+        head = QWidget()
+        head.setObjectName("logHeader")
+        head.setFixedHeight(28)
+        row = QHBoxLayout(head)
+        row.setContentsMargins(0, 0, 8, 0)
+        row.setSpacing(0)
+        self.header = QToolButton()
+        self.header.setObjectName("category")
+        self.header.setText("Log")
+        self.header.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
+        self.header.setCheckable(True)
+        self.header.setChecked(True)
+        self.header.setIcon(fold_icon(True))
+        self.header.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+        self.header.toggled.connect(self._fold)
+        row.addWidget(self.header, 1)
+        clear = QPushButton("Clear")
+        clear.setObjectName("logClear")
+        clear.setToolTip("Empties the log")
+        row.addWidget(clear)
+        layout.addWidget(head)
+        self.text = QTextEdit()
+        self.text.setObjectName("log")
+        self.text.setReadOnly(True)
+        self.text.setMinimumHeight(90)
+        self.text.setUndoRedoEnabled(False)
+        self.text.document().setMaximumBlockCount(3000)
+        self.text.document().setDocumentMargin(4)
+        self.text.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        clear.clicked.connect(self.text.clear)
+        layout.addWidget(self.text, 1)
+
+    def _fold(self, shown: bool) -> None:
+        self.header.setIcon(fold_icon(shown))
+        self.text.setVisible(shown)
+        self.setMaximumHeight(16777215 if shown else 28)
+
+    def add(self, line: str, style: QTextCharFormat) -> None:
+        cursor = self.text.textCursor()
+        cursor.movePosition(QTextCursor.MoveOperation.End)
+        if not self.text.document().isEmpty():
+            cursor.insertBlock()
+        # lines as far apart as in the two programs made with Tk, which round the font's height up to whole pixels
+        font, scale = self.text.fontMetrics(), self.text.devicePixelRatioF()
+        height = (math.ceil(font.ascent() * scale) + math.ceil(font.descent() * scale)) / scale
+        lines = QTextBlockFormat()
+        lines.setLineHeight(height, QTextBlockFormat.LineHeightTypes.FixedHeight.value)
+        cursor.setBlockFormat(lines)
+        dim = QTextCharFormat()
+        dim.setForeground(QColor("#5a5a5a"))
+        cursor.insertText(time.strftime("[%H:%M:%S] "), dim)
+        cursor.insertText(line, style)
+        self.text.setTextCursor(cursor)
+        self.text.ensureCursorVisible()
+
+
+class Note(QLabel):
+    """A small text under a row. It takes no room while it is empty."""
+
+    def setText(self, text: str) -> None:
+        super().setText(text)
+        self.setVisible(bool(text))
+
+
 class Category(QWidget):
     """One collapsible category of the details panel: a header bar and rows of 'name | value'."""
 
-    NAME_WIDTH = 150
+    NAME_WIDTH = 170
 
     def __init__(self, title: str, expanded: bool = True) -> None:
         super().__init__()
@@ -203,6 +374,7 @@ class Category(QWidget):
         self.header = QToolButton()
         self.header.setObjectName("category")
         self.header.setText(title)
+        self.header.setFixedHeight(28)
         self.header.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
         self.header.setCheckable(True)
         self.header.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
@@ -217,7 +389,7 @@ class Category(QWidget):
         self._toggled(expanded)
 
     def _toggled(self, expanded: bool) -> None:
-        self.header.setArrowType(Qt.ArrowType.DownArrow if expanded else Qt.ArrowType.RightArrow)
+        self.header.setIcon(fold_icon(expanded))
         self.body.setVisible(expanded)
 
     def add_row(self, name: str, value: QWidget | QLayout | None, tip: str = "", stretch: bool = False) -> QFrame:
@@ -242,11 +414,12 @@ class Category(QWidget):
         return row
 
     def add_note(self, text: str) -> QLabel:
-        note = QLabel(text)
-        note.setObjectName("dim")
+        note = Note(text)
+        note.setObjectName("note")
         note.setWordWrap(True)
         note.setContentsMargins(22 + self.NAME_WIDTH + 6, 0, 10, 6)
         self.rows.addWidget(note)
+        note.setVisible(bool(text))
         return note
 
 
@@ -297,8 +470,25 @@ def toggle(text: str, checked: bool, tip: str, slot) -> QPushButton:
     return button
 
 
+def bar_icon(kind: str, primary: bool = False) -> QIcon:
+    """One of the top bar's icons (bar_icons.py), the same in every program."""
+    icon = QIcon()
+    for mode, colour in ((QIcon.Mode.Normal, "#ffffff" if primary else "#d8d8d8"),
+                         (QIcon.Mode.Disabled, "#7c8794" if primary else "#5a5a5a")):
+        for scale in (1, 1.25, 1.5, 1.75, 2, 3):
+            pixmap = QPixmap()
+            pixmap.loadFromData(bar_icons.png(kind, round(18 * scale), colour, gap=round(4 * scale)))
+            pixmap.setDevicePixelRatio(scale)
+            icon.addPixmap(pixmap, mode)
+    return icon
+
+
 def command(text: str, tip: str, slot, primary: bool = False) -> QToolButton:
+    kind, _, text = text.partition("  ")
     button = QToolButton()
+    button.setIcon(bar_icon(kind, primary))
+    button.setIconSize(QSize(22, 18))
+    button.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
     button.setObjectName("commandPrimary" if primary else "command")
     button.setText(text)
     button.setToolTip(tip)
@@ -314,6 +504,17 @@ def hint_label(text: str, colour: str = "#f0f0f0") -> QLabel:
     return label
 
 
+class HistoryKeys(QObject):
+    """Lets Ctrl+Z / Ctrl+Shift+Z / Ctrl+Y through a number field to the window."""
+
+    def eventFilter(self, watched, event) -> bool:
+        if event.type() == QEvent.Type.ShortcutOverride and event.modifiers() & Qt.KeyboardModifier.ControlModifier \
+                and event.key() in (Qt.Key.Key_Z, Qt.Key.Key_Y):
+            event.ignore()
+            return True
+        return False
+
+
 class MainWindow(QMainWindow):
     def __init__(self) -> None:
         super().__init__()
@@ -327,6 +528,7 @@ class MainWindow(QMainWindow):
         self.process_kind = ""
         self.process_buffer = ""
         self.export_target = ""
+        self.confirming = False  # the export that runs is for Confirm
         self.stage_index, self.stage_count = 0, len(engine.STAGES)
         self.playing = False
         self.play_time = 0.0
@@ -337,6 +539,7 @@ class MainWindow(QMainWindow):
 
         self.setCentralWidget(self._build())
         self._build_shortcuts()
+        self._build_history()
         self.timer = QTimer(self)
         self.timer.timeout.connect(self.tick)
         self.timer.start(15)
@@ -368,35 +571,48 @@ class MainWindow(QMainWindow):
         splitter.setChildrenCollapsible(False)
         splitter.setStretchFactor(0, 0)
         splitter.setStretchFactor(1, 1)
-        splitter.setSizes([400, 1200])
+        splitter.setSizes([500, 1200])  # the panel is as wide in every program
         root_layout.addWidget(splitter, 1)
         return root
 
     def _build_command_bar(self) -> QWidget:
         bar = QWidget()
         bar.setObjectName("commandBar")
+        bar.setFixedHeight(43)  # 42 and the line under it, as in every program
         layout = QHBoxLayout(bar)
-        layout.setContentsMargins(10, 6, 10, 6)
+        layout.setContentsMargins(0, 0, 10, 0)
         layout.setSpacing(4)
+        head = QWidget()  # as wide in every program, so that the buttons start at the same place
+        head.setObjectName("commandHead")
+        head.setMinimumWidth(345)
+        head_layout = QHBoxLayout(head)
+        head_layout.setContentsMargins(10, 0, 8, 0)
+        head_layout.setSpacing(8)
         logo = QLabel()
         icon_path = ASSETS / "icon.png"
         if icon_path.exists():
             logo.setPixmap(QPixmap(str(icon_path)).scaled(26, 26, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation))
-        layout.addWidget(logo)
+        head_layout.addWidget(logo)
         brand = QLabel("Vivo VideoMocap")
         brand.setObjectName("brand")
-        layout.addWidget(brand)
-        tagline = QLabel("  Video → 3D motion · Body + Fingers")
+        head_layout.addWidget(brand)
+        tagline = QLabel("Video → 3D motion · Body + Fingers")
         tagline.setObjectName("tagline")
-        layout.addWidget(tagline)
-        layout.addSpacing(24)
-        self.open_button = command("📂  Open Video", "Pick the video to capture (a fixed camera works best). You can also drop a video on the window.", self.browse_video)
-        self.extract_button = command("▶  Extract Motion", "Run body (GVHMR) and hand (WiLoR) capture on the video. Finished steps are kept, so running it again is quick.", self.extract, primary=True)
-        self.resmooth_button = command("↻  Re-apply Smoothing", "Run only the merge and smoothing step again with the Smoothing settings on the left (a few seconds).", self.resmooth)
-        self.stop_button = command("■  Stop", "Stop the running extraction.", self.stop_process)
-        self.export_button = command("⇪  Export FBX / BVH", "Write the take as FBX and BVH (SMPL-X skeleton with fingers) to a folder you pick.", self.export)
-        self.folder_button = command("📁  Output Folder", "Open the take's folder (results, overlay videos, exports).", self.open_take_folder)
-        for button in (self.open_button, self.extract_button, self.resmooth_button, self.stop_button, self.export_button, self.folder_button):
+        head_layout.addWidget(tagline)
+        head_layout.addStretch(1)
+        layout.addWidget(head)
+        self.open_button = command("open  Open Video", "Pick the video to capture (a fixed camera works best). You can also drop a video on the window.", self.browse_video)
+        self.extract_button = command("play  Extract Motion", "Run body (GVHMR) and hand (WiLoR) capture on the video. Finished steps are kept, so running it again is quick.", self.extract, primary=True)
+        self.resmooth_button = command("again  Re-apply Smoothing", "Run only the merge and smoothing step again with the Smoothing settings on the left (a few seconds).", self.resmooth)
+        self.stop_button = command("stop  Stop", "Stop the running extraction.", self.stop_process)
+        self.export_button = command("export  Export FBX / BVH", "Write the take as FBX and BVH (SMPL-X skeleton with fingers) to a folder you pick.", self.export)
+        self.folder_button = command("folder  Output Folder", "Open the take's folder (results, overlay videos, exports).", self.open_take_folder)
+        self.confirm_button = command("confirm  Confirm", "Keep this motion in Actorsmith Studio: it shows under My Motions on the left, "
+                                      "ready for the next steps. No file has to be exported.", self.confirm)
+        self.confirm_button.setVisible(studio_link.active())
+        self.reset_button = command("reset  Reset…", "Start again: the options back to their defaults, the open video or take closed, or everything. Nothing on disk is deleted.", self.show_reset_menu)
+        for button in (self.open_button, self.extract_button, self.resmooth_button, self.stop_button, self.confirm_button, self.export_button,
+                       self.folder_button, self.reset_button):
             layout.addWidget(button)
         layout.addStretch(1)
         self.take_label = QLabel("")
@@ -485,6 +701,13 @@ class MainWindow(QMainWindow):
                     "body (jumps and lifted feet are kept). Turn off for people who barely touch the ground "
                     "(wires, hanging, trampoline): then the floor height is set once for the whole take. "
                     "Changing it on a finished take only redoes the last steps (seconds).")
+        self.level_box = QCheckBox()
+        self.level_box.setChecked(self.settings.value("lying_on_floor", "true") == "true")
+        ext.add_row("Lying on Floor", self.level_box,
+                    "On: when the camera stands still, someone who falls or lies down lies on the floor instead of leaning "
+                    "out of it. Standing and walking are not changed, and neither are videos with a moving camera. "
+                    "Turn off when someone lies on a sofa or a bed. "
+                    "Changing it on a finished take redoes the steps after the hands (no new capture).")
         self.refine_box = QCheckBox()
         self.refine_box.setChecked(self.settings.value("refine", "true") == "true")
         ext.add_row("Clean Up (Lissom)", self.refine_box,
@@ -580,20 +803,22 @@ class MainWindow(QMainWindow):
 
         lower = QWidget()
         ll = QVBoxLayout(lower)
-        ll.setContentsMargins(8, 0, 8, 8)
+        ll.setContentsMargins(8, 8, 8, 8)
         ll.setSpacing(6)
+        head = QWidget()  # a header bar with its button, as the log has
+        head.setObjectName("logHeader")
+        head.setFixedHeight(28)
+        heading_row = QHBoxLayout(head)
+        heading_row.setContentsMargins(12, 0, 8, 0)
         heading = QLabel("Takes   (click one to view it)")
-        heading.setObjectName("heading")
-        heading_row = QHBoxLayout()
-        heading_row.setSpacing(4)
+        heading.setObjectName("panelTitle")
         heading_row.addWidget(heading)
         heading_row.addStretch(1)
         self.delete_take_button = QPushButton("Delete")
-        self.delete_take_button.setObjectName("small")
+        self.delete_take_button.setObjectName("logClear")
         self.delete_take_button.setToolTip("Delete the selected take (its folder goes to the Recycle Bin; the original video is kept). Key: Delete")
         self.delete_take_button.clicked.connect(self.delete_selected)
         heading_row.addWidget(self.delete_take_button)
-        ll.addLayout(heading_row)
         self.search_edit = QLineEdit()
         self.search_edit.setObjectName("search")
         self.search_edit.setPlaceholderText("Search Takes")
@@ -619,40 +844,40 @@ class MainWindow(QMainWindow):
         box.addWidget(self.take_list, 1)
         ll.addLayout(box, 2)
 
-        self.progress = QProgressBar()
-        self.progress.setRange(0, 1000)
-        self.progress.setTextVisible(False)
-        self.progress.setFixedHeight(8)
-        self.progress.setStyleSheet(GAUGE_STYLE)
-        self.progress_label = QLabel("Idle")
-        self.progress_label.setObjectName("dim")
-        ll.addWidget(self.progress_label)
-        ll.addWidget(self.progress)
+        self.progress_panel = ProgressPanel()
+        self.progress = self.progress_panel.bar
 
-        self.log = QPlainTextEdit()
-        self.log.setReadOnly(True)
-        self.log.setMinimumHeight(90)
-        self.log.setLineWrapMode(QPlainTextEdit.LineWrapMode.NoWrap)
-        self.log.setMaximumBlockCount(3000)
-        ll.addWidget(self.log, 3)
+        self.log_panel = LogPanel()
+        self.log = self.log_panel.text
 
         left = QSplitter(Qt.Orientation.Vertical)
+        takes = QWidget()
+        column = QVBoxLayout(takes)
+        column.setContentsMargins(0, 0, 0, 0)
+        column.setSpacing(0)
+        column.addWidget(head)
+        column.addWidget(lower, 1)
         left.addWidget(scroll)
-        left.addWidget(lower)
+        left.addWidget(takes)
+        left.addWidget(self.progress_panel)
+        left.addWidget(self.log_panel)
         left.setChildrenCollapsible(False)
-        left.setSizes([430, 470])
+        for i, stretch in enumerate((3, 2, 0, 0)):  # the progress and the log stand at the same height in every program
+            left.setStretchFactor(i, stretch)
+        left.setSizes([360, 240, 90, 200])
         return left
 
     def _view_header(self, title: str, widgets: list[QWidget]) -> QWidget:
         header = QWidget()
         header.setObjectName("viewHeader")
+        header.setFixedHeight(34)  # as in every program
         layout = QHBoxLayout(header)
-        layout.setContentsMargins(8, 4, 8, 4)
+        layout.setContentsMargins(8, 0, 8, 0)
         layout.setSpacing(4)
         label = QLabel(title)
         label.setObjectName("viewTitle")
         layout.addWidget(label)
-        layout.addSpacing(10)
+        layout.addSpacing(8)
         for widget in widgets:
             if widget is None:
                 layout.addStretch(1)
@@ -736,6 +961,7 @@ class MainWindow(QMainWindow):
         self.view_layout.setToolTip("Several views at once (Perspective, Top, Side, Bottom...). Click a view's name (bottom left) "
                                     "to change it; double click a view to show it big, double click again to go back. "
                                     "Flat views: drag to move, wheel to zoom.")
+        self.view_layout.setMinimumWidth(90)  # gives way when the window is narrow
         self.view_layout.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         self.view_layout.currentIndexChanged.connect(self.view_changed)
         reset = QPushButton("Reset View")
@@ -767,29 +993,32 @@ class MainWindow(QMainWindow):
         # ---- transport, shared by both views
         transport_bar = QWidget()
         transport_bar.setObjectName("transport")
+        transport_bar.setFixedHeight(36)  # as in every program
         transport = QHBoxLayout(transport_bar)
         transport.setContentsMargins(8, 5, 10, 5)
         transport.setSpacing(8)
         self.first_button = self._transport_button("first", "First frame (Home)", lambda: self.seek(0))
+        self.back_button = self._transport_button("back", "One frame back (Left)", lambda: self.step(-1))
         self.reverse_button = self._transport_button("reverse", "Play backwards / pause", lambda: self.toggle_play(-1))
-        self.play_button = self._transport_button("play", "Play / pause (Space).  Left / Right keys: one frame", lambda: self.toggle_play(1))
+        self.play_button = self._transport_button("play", "Play / pause (Space)", lambda: self.toggle_play(1))
+        self.next_button = self._transport_button("next", "One frame on (Right)", lambda: self.step(1))
         self.last_button = self._transport_button("last", "Last frame (End)", lambda: self.seek(10 ** 9))
         self.slider = TimelineSlider(Qt.Orientation.Horizontal)
         self.slider.setRange(0, 0)
         self.slider.sliderMoved.connect(self.seek)
         self.slider.sliderPressed.connect(lambda: self.seek(self.slider.value()))
-        self.frame_label = QLabel("0 / 0")
+        self.frame_label = QLabel("0 / 0     0.00 s")
         self.frame_label.setMinimumWidth(150)
         self.frame_label.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
         self.speed_combo = QComboBox()
         for label, _ in SPEEDS:
             self.speed_combo.addItem(label)
-        self.speed_combo.setCurrentIndex(2)
+        self.speed_combo.setCurrentText("1x")
         self.speed_combo.setToolTip("Playback speed")
         self.speed_combo.currentIndexChanged.connect(lambda i: setattr(self, "speed", SPEEDS[i][1]))
         self.loop_box = QCheckBox("Loop")
         self.loop_box.setChecked(True)
-        for widget in (self.first_button, self.reverse_button, self.play_button, self.last_button, self.slider, self.frame_label, self.speed_combo, self.loop_box):
+        for widget in (self.first_button, self.back_button, self.reverse_button, self.play_button, self.next_button, self.last_button, self.slider, self.frame_label, self.speed_combo, self.loop_box):
             transport.addWidget(widget, 1 if widget is self.slider else 0)
 
         right = QWidget()
@@ -802,9 +1031,10 @@ class MainWindow(QMainWindow):
 
     def _transport_button(self, icon: str, tip: str, slot) -> QPushButton:
         button = QPushButton()
-        button.setIcon(transport_icon(icon))
-        button.setObjectName("small")
-        button.setFixedWidth(40)
+        button.setIcon(transport_icon(icon, 60))
+        button.setIconSize(QSize(20, 20))
+        button.setObjectName("play")
+        button.setFixedSize(40, 26)
         button.setToolTip(tip)
         button.clicked.connect(slot)
         return button
@@ -815,6 +1045,91 @@ class MainWindow(QMainWindow):
             shortcut = QShortcut(QKeySequence(key), self)
             shortcut.setContext(Qt.ShortcutContext.WindowShortcut)
             shortcut.activated.connect(slot)
+        # undo / redo of the settings; in a number field too, whose own undo knows only what was typed there
+        for key, slot in (("Ctrl+Z", self.undo), ("Ctrl+Shift+Z", self.redo), ("Ctrl+Y", self.redo)):
+            shortcut = QShortcut(QKeySequence(key), self)
+            shortcut.setContext(Qt.ShortcutContext.WindowShortcut)
+            shortcut.activated.connect(slot)
+        self._history_keys = HistoryKeys(self)
+        for spin in self.findChildren(QAbstractSpinBox):
+            spin.installEventFilter(self._history_keys)
+            spin.lineEdit().installEventFilter(self._history_keys)
+
+    # ================================================================== undo / redo of the settings
+    def _build_history(self) -> None:
+        self.history = History(self._settings_now, self._settings_back, lambda: QApplication.mouseButtons() != Qt.MouseButton.NoButton)
+        for name, box in (("Range", self.range_box), ("Overlay Videos", self.render_box), ("Feet on Floor", self.floor_box),
+                          ("Lying on Floor", self.level_box), ("Clean Up (Lissom)", self.refine_box), ("Write FBX / BVH", self.export_box)):
+            box.toggled.connect(lambda _=False, n=name: self.history.touch(n))
+        for name, combo in (("Lens Focal Length", self.lens_combo), ("Smoothing Preset", self.smooth_combo)):
+            combo.currentIndexChanged.connect(lambda _=0, n=name: self.history.touch(n))
+        for name, spin in (("People to Track", self.people_spin), ("Focal Length", self.focal_spin), ("Range Start", self.range_spins["start"]),
+                           ("Range End", self.range_spins["end"]), *((f"Smoothing: {key}", spin) for key, spin in self.smooth_spins.items())):
+            spin.valueChanged.connect(lambda _=0, n=name: self.history.touch(n, number=True))
+
+    def _settings_now(self) -> dict:
+        return dict(people=self.people_spin.value(), lens=self.lens_combo.currentIndex(), focal=self.focal_spin.value(),
+                    render=self.render_box.isChecked(), floor=self.floor_box.isChecked(), level=self.level_box.isChecked(),
+                    refine=self.refine_box.isChecked(), export=self.export_box.isChecked(),
+                    preset=self.smooth_combo.currentIndex(), smoothing=dict(self.custom_smoothing),
+                    range=(self.range_box.isChecked(), self.range_spins["start"].value(), self.range_spins["end"].value()))
+
+    def _settings_back(self, state: dict) -> None:
+        self.people_spin.setValue(state["people"])
+        self.lens_combo.setCurrentIndex(state["lens"])
+        self.focal_spin.setValue(state["focal"])
+        for box, key in ((self.render_box, "render"), (self.floor_box, "floor"), (self.level_box, "level"),
+                         (self.refine_box, "refine"), (self.export_box, "export")):
+            box.setChecked(state[key])
+        self.custom_smoothing = dict(state["smoothing"])
+        self.smooth_combo.setCurrentIndex(state["preset"])
+        self.smoothing_preset_changed()
+        on, start, end = state["range"]
+        self.range_box.setChecked(on)
+        self.range_spins["start"].setValue(start)
+        self.range_spins["end"].setValue(end)
+
+    def undo(self) -> None:
+        self._history_step(self.history.undo, "Undo")
+
+    def redo(self) -> None:
+        self._history_step(self.history.redo, "Redo")
+
+    def _history_step(self, step, word: str) -> None:
+        what = step()
+        self.write_log(f"{word}: {what}" if what else f"Nothing to {word.lower()}.")
+
+    # ================================================================== reset
+    def show_reset_menu(self) -> None:
+        """What can be reset, under the Reset button. The same three choices in every program."""
+        menu = self.reset_menu = QMenu(self)
+        menu.addAction("Options Only", self.reset_options)
+        menu.addAction("Video and Take Only", self.start_over)
+        menu.addSeparator()
+        menu.addAction("Everything", lambda: self.start_over(options=True))
+        menu.popup(self.reset_button.mapToGlobal(self.reset_button.rect().bottomLeft()))
+
+    def reset_options(self) -> None:
+        """The options as in a new installation. The part of the video that was picked and the engine paths stay."""
+        with self.history.group("Reset Options"):
+            self._settings_back({**self._settings_now(), "people": 1, "lens": 0, "focal": 35.0, "render": False, "floor": True, "level": True,
+                                 "refine": True, "export": True, "preset": 0, "smoothing": dict(SMOOTH_PRESETS["Default"])})
+        self.write_log("The options are back to their defaults. Ctrl+Z brings yours back.")
+
+    def start_over(self, options: bool = False) -> None:
+        """Closes the open video or take, as when the program was just started. Takes and videos stay on disk and in the list."""
+        if self.video_path or self.take is not None:
+            answer = QMessageBox.question(self, "Reset", "Close the open video or take" + (" and put the options back to their defaults" if options else "")
+                                          + "?\n\nTakes and videos are not deleted; they stay in the Takes list.")
+            if answer != QMessageBox.StandardButton.Yes:
+                return
+        self.clear_view()
+        self.take_list.setCurrentRow(-1)
+        self.range_box.setChecked(False)
+        self.reset_range(0.0)
+        self.write_log("The window is empty again. Drop a video on it, or press Open Video.")
+        if options:
+            self.reset_options()
 
     @staticmethod
     def _number(low: float, high: float, step: float, value: float, decimals: int = 2) -> QDoubleSpinBox:
@@ -829,8 +1144,6 @@ class MainWindow(QMainWindow):
 
     # ================================================================== log
     def write_log(self, text: str, colour: str | None = None) -> None:
-        cursor = self.log.textCursor()
-        cursor.movePosition(QTextCursor.MoveOperation.End)
         for line in text.splitlines() or [""]:
             style = QTextCharFormat()
             low = line.strip().lower()
@@ -844,9 +1157,8 @@ class MainWindow(QMainWindow):
                     tint = "#7fb8ff"
             if tint:
                 style.setForeground(QColor(tint))
-            cursor.insertText(line + "\n", style)
-        self.log.setTextCursor(cursor)
-        self.log.ensureCursorVisible()
+            if low:
+                self.log_panel.add(line, style)
 
     # ================================================================== engine
     def check_engine(self) -> bool:
@@ -941,6 +1253,7 @@ class MainWindow(QMainWindow):
         opts["render"] = self.render_box.isChecked()
         opts["export"] = self.export_box.isChecked()
         opts["floor"] = "contact" if self.floor_box.isChecked() else "once"
+        opts["level"] = "auto" if self.level_box.isChecked() else "off"
         lissom = self.lissom_edit.text().strip()
         opts["refine"] = self.refine_box.isChecked() and engine.is_lissom(lissom)
         opts["lissom_dir"] = lissom
@@ -957,6 +1270,7 @@ class MainWindow(QMainWindow):
         self.settings.setValue("render", "true" if self.render_box.isChecked() else "false")
         self.settings.setValue("auto_export", "true" if self.export_box.isChecked() else "false")
         self.settings.setValue("feet_on_floor", "true" if self.floor_box.isChecked() else "false")
+        self.settings.setValue("lying_on_floor", "true" if self.level_box.isChecked() else "false")
         self.settings.setValue("refine", "true" if self.refine_box.isChecked() else "false")
         self.settings.setValue("opacity", self.opacity_slider.value())
 
@@ -981,7 +1295,7 @@ class MainWindow(QMainWindow):
         self.video_hint.setVisible(False)
         self.write_log(f"Opening {path}")
         if self.process is None:
-            self.progress_label.setText(f"Opening video…  {name}")
+            self.progress_panel.say(f"Opening video…  {name}")
         if not hasattr(self, "loading_timer"):
             self.loading_timer = QTimer(self)
             self.loading_timer.timeout.connect(self.loading_tick)
@@ -1007,7 +1321,7 @@ class MainWindow(QMainWindow):
         self.opening_path = None
         seconds = time.perf_counter() - self.opening_started
         if self.process is None:
-            self.progress_label.setText("Idle")
+            self.progress_panel.say("Ready", "ready")
         if reader is None:
             self.write_log(f"ERROR could not open the video: {error}")
             self.video_hint.setVisible(self.video_view.reader is None)
@@ -1024,7 +1338,9 @@ class MainWindow(QMainWindow):
         self.write_log(f"Video: {path}" + (f"  (opened in {seconds:.0f} s)" if seconds >= 1 else ""))
         # a take with this name already extracted? show it
         eng = self.engine_edit.text().strip()
-        existing = engine.outputs_dir(eng) / Path(path).stem if eng else None
+        existing = engine.outputs_dir(eng) / self.take_name_of(path, reader.count) if eng else None
+        if existing is not None and existing.name != Path(path).stem:
+            self.write_log(f"Another video named '{Path(path).stem}' was extracted before. This one is a different video: its take is '{existing.name}'.", "#f0a030")
         done = bool(existing and (existing / SCENE_FILE).exists())
         if done:
             self.write_log(f"This video was extracted before: showing take '{existing.name}'. Extract Motion again only redoes missing steps.")
@@ -1047,10 +1363,20 @@ class MainWindow(QMainWindow):
         value = self.settings.value("pending_videos", [])
         return [value] if isinstance(value, str) else list(value or [])
 
+    def take_name_of(self, path: str, frames: int | None = None) -> str:
+        """The take a video belongs to. Usually the name of its file; another video of the same name gets its own take."""
+        known = self.__dict__.setdefault("video_frames", {})
+        if frames:
+            known[path] = frames
+        try:
+            return engine.take_name(self.engine_edit.text().strip(), path, known.get(path))
+        except Exception:  # noqa: BLE001  (an older engine, or the file is not reachable right now)
+            return Path(path).stem
+
     def remember_source(self, path: str) -> None:
         pending = [p for p in self.pending_videos() if p != path]
         self.settings.setValue("pending_videos", [path] + pending[:7])
-        self.settings.setValue(f"source/{Path(path).stem}", path)
+        self.settings.setValue(f"source/{self.take_name_of(path)}", path)
 
     def take_clicked(self, item: QListWidgetItem) -> None:
         data = item.data(Qt.ItemDataRole.UserRole)
@@ -1079,6 +1405,7 @@ class MainWindow(QMainWindow):
         for spin in self.range_spins.values():
             spin.blockSignals(False)
         self.range_changed()
+        self.history.rebase("range")  # a part picked in another video means nothing to this one
 
     def range_to_playhead(self, key: str) -> None:
         if not self.range_available():
@@ -1148,7 +1475,7 @@ class MainWindow(QMainWindow):
         data = item.data(Qt.ItemDataRole.UserRole)
         if data.startswith(VIDEO_ITEM):
             path = data[len(VIDEO_ITEM):]
-            if self.busy_with(Path(path).stem):
+            if self.busy_with(self.take_name_of(path)):
                 self.write_log("This video is being extracted. Press Stop first.", "#f0a030")
                 return
             # only the list entry goes; the video file itself is not touched
@@ -1204,7 +1531,7 @@ class MainWindow(QMainWindow):
         outputs = engine.outputs_dir(eng)
         running = Path(self.expected_take).name if self.process is not None and getattr(self, "expected_take", None) else None
         for path in self.pending_videos():
-            stem = Path(path).stem
+            stem = self.take_name_of(path)
             if (outputs / stem / SCENE_FILE).exists() and stem != running:
                 continue
             state = "extracting…" if stem == running else "not extracted yet"
@@ -1249,7 +1576,7 @@ class MainWindow(QMainWindow):
         self.viewport.set_take(take)
         self.setup_timeline(take.num_frames, take.fps)
         self.video_hint.setVisible(False)
-        if not self.video_path or Path(self.video_path).stem != take.name:
+        if not self.video_path or self.take_name_of(self.video_path) != take.name:
             source = self.settings.value(f"source/{take.name}", "")
             self.video_path = source if source and Path(source).exists() else None
             self.video_edit.setText(self.video_path or str(take.video_path))
@@ -1288,7 +1615,8 @@ class MainWindow(QMainWindow):
             self.slider.blockSignals(False)
         fps = getattr(self, "fps", 30.0)
         total = getattr(self, "num_frames", 1)
-        self.frame_label.setText(f"{frame + 1} / {total}    {frame / fps:5.2f} s")
+        empty = self.take is None and self.video_view.reader is None
+        self.frame_label.setText(f"{0 if empty else frame + 1} / {0 if empty else total}    {frame / fps:5.2f} s")
         self.gizmo.update()
 
     def tick(self) -> None:
@@ -1393,8 +1721,10 @@ class MainWindow(QMainWindow):
                 row.setEnabled(available)
         self.resmooth_button.setEnabled(ready and not running and self.take is not None)
         self.export_button.setEnabled(ready and not running and self.take is not None)
+        self.confirm_button.setEnabled(ready and not running and self.take is not None)
         self.stop_button.setEnabled(running)
         self.open_button.setEnabled(not running)
+        self.reset_button.setEnabled(not running and not opening)
         self.folder_button.setEnabled(self.take is not None or bool(self.video_path))
         self.delete_take_button.setEnabled(self.take_list.currentItem() is not None)
 
@@ -1436,8 +1766,8 @@ class MainWindow(QMainWindow):
         if not self.video_path or not self.check_engine():
             return
         self.save_options()
-        self.progress_label.setText("Starting…")
-        self.expected_take = engine.outputs_dir(self.engine_edit.text().strip()) / Path(self.video_path).stem
+        self.progress_panel.say("Starting…")
+        self.expected_take = engine.outputs_dir(self.engine_edit.text().strip()) / self.take_name_of(self.video_path)
         args = engine.extract_args(self.engine_edit.text().strip(), self.video_path, self.options(), force if isinstance(force, str) else None)
         part = self.range_selection()
         if part:
@@ -1451,7 +1781,7 @@ class MainWindow(QMainWindow):
         if self.take is None:
             return
         self.save_options()
-        self.progress_label.setText("Re-applying smoothing…")
+        self.progress_panel.say("Re-applying smoothing…")
         args = engine.extract_args(self.engine_edit.text().strip(), str(self.take.video_path), self.options(), "merge")
         args += ["--take_name", self.take.name, "--fps", f"{self.take.fps:.6f}"]
         if "--people" not in args:
@@ -1603,8 +1933,8 @@ class MainWindow(QMainWindow):
             # (the steps take very different times: the body step alone is most of a run). It never moves back.
             share = elapsed / max(elapsed + left, 1e-6)
             self.progress.setValue(max(self.progress.value(), min(int(1000 * share), 990)))
-        self.progress_label.setText(base + suffix)
-        self.progress_label.setToolTip(f"Running for {duration_text(elapsed)}. The time left is an estimate; "
+        self.progress_panel.say(base + suffix)
+        self.progress_panel.label.setToolTip(f"Running for {duration_text(elapsed)}. The time left is an estimate; "
                                        "it gets better after each run on this PC.")
 
     def process_finished(self, exit_code: int, _status) -> None:
@@ -1617,12 +1947,12 @@ class MainWindow(QMainWindow):
         self.job = None
         if hasattr(self, "eta_timer"):
             self.eta_timer.stop()
-        self.progress_label.setToolTip("")
+        self.progress_panel.label.setToolTip("")
         self.process.deleteLater()
         self.process = None
         ok = exit_code == 0
         self.progress.setValue(1000 if ok else self.progress.value())
-        self.progress_label.setText(("Done" if ok else "Failed / stopped") + f"  ({duration_text(seconds)})")
+        self.progress_panel.say(("Done" if ok else "Failed / stopped") + f"  ({duration_text(seconds)})", "ok" if ok else "error")
         if kind == "extract":
             if ok:
                 folder = Path(self.expected_take)
@@ -1638,6 +1968,7 @@ class MainWindow(QMainWindow):
             if ok:
                 self.finish_export()
             else:
+                self.confirming = False
                 self.write_log(f"ERROR export ended with code {exit_code}.")
         self.update_buttons()
 
@@ -1659,7 +1990,10 @@ class MainWindow(QMainWindow):
             return
         self.settings.setValue("export_folder", folder)
         self.export_target = folder
-        self.progress_label.setText("Exporting…")
+        self.progress_panel.say("Exporting…")
+        self.start_export()
+
+    def start_export(self) -> None:
         self.export_queue = [(str(a.folder), self.take.name if a.index == 0 else f"{self.take.name}_p{a.index + 1}") for a in self.take.people]
         self.export_next()
 
@@ -1670,6 +2004,10 @@ class MainWindow(QMainWindow):
     def finish_export(self) -> None:
         if getattr(self, "export_queue", None):
             self.export_next()
+            return
+        if self.confirming:
+            self.confirming = False
+            self.keep_motions()
             return
         written = []
         for source in self.export_files(self.take):
@@ -1684,6 +2022,29 @@ class MainWindow(QMainWindow):
             QDesktopServices.openUrl(QUrl.fromLocalFile(self.export_target))
         else:
             self.write_log("ERROR export finished but no FBX / BVH was written.")
+
+    def confirm(self) -> None:
+        """Inside Actorsmith Studio: the take goes into its library. Its FBX is written first if that is missing or old."""
+        if self.take is None or self.process is not None:
+            return
+        fresh = all(fbx.exists() and fbx.stat().st_mtime >= (fbx.parent / SCENE_FILE).stat().st_mtime for fbx in self.take_fbx())
+        if fresh:
+            self.keep_motions()
+        else:
+            self.confirming = True
+            self.progress_panel.say("Confirming…")
+            self.start_export()
+
+    def take_fbx(self) -> list[Path]:
+        return [path for path in self.export_files(self.take) if path.suffix == ".fbx"]
+
+    def keep_motions(self) -> None:
+        try:
+            names = [studio_link.keep("motions", fbx.stem, str(fbx), "Vivo VideoMocap") for fbx in self.take_fbx()]
+        except OSError as error:
+            self.write_log(f"ERROR the motion could not be confirmed: {error}")
+            return
+        self.write_log("Confirmed. It is under My Motions on the left: " + ", ".join(names), "#5ec26a")
 
     def open_take_folder(self) -> None:
         folder = self.take.folder if self.take else (Path(self.video_path).parent if self.video_path else None)

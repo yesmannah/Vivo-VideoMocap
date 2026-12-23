@@ -20,7 +20,7 @@ from tqdm import tqdm
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from common import (  # noqa: E402
     L_ELBOW, L_SHOULDER, L_WRIST, R_ELBOW, R_SHOULDER, R_WRIST, WILOR_DIR,
-    load_gvhmr, make_smplx, mirror_mat, project, smplx_forward,
+    half_precision, load_gvhmr, make_smplx, mirror_mat, project, smplx_forward,
 )
 
 
@@ -53,6 +53,22 @@ def assign(boxes, confs, slots, max_cost):
         C[r, n + r] = max_cost  # leave this arm empty
     rows, cols = linear_sum_assignment(C)
     return {slots[r][0]: int(c) for r, c in zip(rows, cols) if c < n and C[r, c] < big}
+
+
+def hand_crop(dataset, cfg, img, box, side, rescale):
+    """The network's input for one hand. WiLoR's own code blurs and copies the whole frame for every hand; only the
+    part around the hand matters, so it gets just that part. The numbers it stores are those of the whole frame."""
+    h, w = img.shape[:2]
+    reach = rescale * max(box[2] - box[0], box[3] - box[1]) * 1.4  # wider than the crop with its blur
+    cx, cy = (box[0] + box[2]) / 2, (box[1] + box[3]) / 2
+    x0, y0 = max(int(cx - reach), 0), max(int(cy - reach), 0)
+    x1, y1 = min(int(cx + reach) + 2, w), min(int(cy + reach) + 2, h)
+    part = np.ascontiguousarray(img[y0:y1, x0:x1])
+    shift = np.array([x0, y0, x0, y0], dtype=box.dtype)
+    item = dataset(cfg, part, (box - shift)[None], np.array([1.0 if side == "right" else 0.0]), rescale_factor=rescale)[0]
+    item["box_center"] = item["box_center"] + shift[:2].astype(item["box_center"].dtype)
+    item["img_size"] = 1.0 * np.array([w, h])
+    return item
 
 
 def load_wilor_model(checkpoint_path, cfg_path):
@@ -118,6 +134,8 @@ def main():
 
     model, cfg = load_wilor_model("./pretrained_models/wilor_final.ckpt", "./pretrained_models/model_config.yaml")
     model = model.to(dev).eval()
+    for block in model.backbone.blocks:  # the heavy part; the pose itself is worked out in full precision
+        half_precision(block)
     detector = YOLO("./pretrained_models/detector.pt")
 
     def empty(Fp):
@@ -187,9 +205,8 @@ def main():
         boxes = det.boxes.xyxy.cpu().numpy()
         confs = det.boxes.conf.cpu().numpy()
         for (pi, side), i in assign(boxes, confs, slots, args.max_cost).items():
-            ds = ViTDetDataset(cfg, img, boxes[i][None], np.array([1.0 if side == "right" else 0.0]),
-                               rescale_factor=args.rescale)
-            pending.append((pi, fi, side, ds[0], boxes[i], float(confs[i])))
+            item = hand_crop(ViTDetDataset, cfg, img, boxes[i], side, args.rescale)
+            pending.append((pi, fi, side, item, boxes[i], float(confs[i])))
         if len(pending) >= args.batch * 4:
             flush()
     flush()

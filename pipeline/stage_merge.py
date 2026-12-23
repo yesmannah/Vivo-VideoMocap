@@ -1,5 +1,7 @@
 """Stage 3: merge GVHMR body + WiLoR hands into SMPL-X, clean + smooth, save params.
 
+- Keeps the direction of gravity steady when the camera stands still, and rests a lying body on the floor (level.py).
+- Turns the arms onto the 2D keypoints of the video (arm_fit.py).
 - Converts MANO hand rotations into the SMPL-X hand frame (Kabsch-aligned templates).
 - Replaces the wrist rotation with WiLoR's hand orientation (relative to GVHMR's forearm).
 - Rejects outlier frames, fills short gaps with slerp, cross-fades to a relaxed hand on long gaps.
@@ -8,6 +10,7 @@
 Output: <gvhmr_dir>/smplx_result.npz
 """
 import argparse
+import json
 import sys
 from pathlib import Path
 
@@ -125,6 +128,9 @@ def main():
     ap.add_argument("--smooth_wrist_sec", type=float, default=0.035)
     ap.add_argument("--smooth_finger_sec", type=float, default=0.045)
     ap.add_argument("--smooth_body_sec", type=float, default=0.0, help="extra body smoothing (GVHMR is already smooth)")
+    ap.add_argument("--no_arm_fit", action="store_true", help="keep GVHMR's arms, do not turn them onto the 2D keypoints")
+    ap.add_argument("--level", choices=["auto", "off"], default="auto",
+                    help="auto: one direction of gravity when the camera stands still, lying bodies rest on the floor")
     args = ap.parse_args()
 
     gdir = Path(args.gvhmr_dir).resolve()
@@ -136,6 +142,21 @@ def main():
 
     # --- MANO -> SMPL-X right-hand frame alignment from rest templates
     body = make_smplx()
+    info = dict(used=False, why="turned off")
+    if args.level == "auto":
+        from level import level_take
+
+        info = level_take(gdir, glob_p, incam_p, body, fps)
+        print("[merge] gravity: " + (f"steady; {info['turned']} frames turned back, {info['most_deg']:.0f} deg at most"
+                                     if info["used"] else f"as GVHMR sees it ({info['why']})"), flush=True)
+    if not args.no_arm_fit:
+        from arm_fit import fit_take
+
+        fitted = fit_take(gdir, glob_p, incam_p, K, body, fps)
+        if fitted:
+            print("[merge] arms turned onto the video: " + ", ".join(
+                f"{k[:-3].replace('_', ' ')} {a:.1f} -> {b:.1f} cm" for k, (a, b) in
+                ((k, v) for k, v in fitted.items() if k.endswith("_cm"))), flush=True)
     mano = make_mano()
     import torch
     with torch.no_grad():
@@ -219,11 +240,21 @@ def main():
     for s, (a, b) in stats.items():
         print(f"[merge] {s}: detected {a}/{F}, kept after outlier rejection {b}/{F}")
 
+    if info["used"]:
+        from level import settle
+
+        track = gdir / "track.npz"
+        present = np.load(track)["present"] if track.exists() else None
+        info.update(settle(out_global, body, fps, present if present is not None and len(present) == F else None))
+        if info["lying"]:
+            print(f"[merge] lying still on {info['lying']} frames: rested on the floor ({info['rest_deg']:.0f} deg at most)", flush=True)
+
     save = {"fps": fps, "K": K, "num_frames": F}
     for pre, d in (("global", out_global), ("incam", out_incam)):
         for k, v in d.items():
             save[f"{pre}_{k}"] = v
     np.savez_compressed(gdir / "smplx_result.npz", **save)
+    (gdir / "level.json").write_text(json.dumps({"level": args.level, **info}), encoding="utf-8")
     print(f"[merge] saved {gdir / 'smplx_result.npz'}")
 
 

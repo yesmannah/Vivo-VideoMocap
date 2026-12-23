@@ -17,6 +17,8 @@ import numpy as np
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from common import aa_to_mat, full_pose_aa, make_smplx, mat_to_aa, motion_file, motion_stamp, smplx_forward, video_fps  # noqa: E402
 
+from level import floor_under, lying_still, read_info  # noqa: E402
+
 SCENE_VERSION = 4  # 3: per-frame floor; 4: floor from foot contacts (long jumps kept), optional
 KEYS = ["global_orient", "body_pose", "left_hand_pose", "right_hand_pose", "transl", "betas"]
 
@@ -77,10 +79,12 @@ FOOT_JOINTS = (7, 8, 10, 11)  # left / right ankle (heel side), left / right foo
 
 
 def lowest_per_frame(body, params, betas, batch=256):
-    """Height of the lowest point of the body (normally a heel or toe) and the foot joints, on every frame."""
+    """Height of the lowest point of the body (normally a heel or toe), the foot joints and the body's joints, on every
+    frame."""
     F = params["global_orient"].shape[0]
     low = np.empty(F)
     feet = np.empty((F, len(FOOT_JOINTS), 3))
+    all_joints = np.empty((F, 22, 3))
     for s in range(0, F, batch):
         sl = slice(s, min(s + batch, F))
         part = {k: v[sl] for k, v in params.items()}
@@ -88,7 +92,8 @@ def lowest_per_frame(body, params, betas, batch=256):
         joints, verts = smplx_forward(body, part)
         low[sl] = verts[:, :, 1].min(1)
         feet[sl] = joints[:, FOOT_JOINTS]
-    return low, feet
+        all_joints[sl] = joints[:, :22]
+    return low, feet, all_joints
 
 
 def _running(values, size, fn):
@@ -203,12 +208,17 @@ def main():
     fps = float(res["fps"]) if "fps" in res else fps
 
     moved = {**pw, "global_orient": local[:, 0], "transl": world_transl}
-    low, feet = lowest_per_frame(body, moved, betas)
+    low, feet, joints = lowest_per_frame(body, moved, betas)
     seen = present if present.any() else np.ones(F, bool)
     if args.floor == "contact":
         # planted feet on the floor (y = 0) on every frame, not only on average: removes GVHMR's slow height drift
         contact = foot_contacts(feet, low, present, fps)
         ground, how = floor_curve(low, contact, present, fps)
+        if read_info(gdir).get("used"):  # someone lying still touches the floor too, with more than the feet
+            still = lying_still(joints, low, fps, present)
+            ground = floor_under(low, ground, still, fps)
+            if still.any():
+                how += f", lying on {100 * still.sum() / max(seen.sum(), 1):.0f}%"
         print(f"[scene] floor: {how}; drift {np.ptp(ground[seen]) * 100:.1f} cm removed; planted feet "
               f"{np.median((low - ground)[contact]) * 100 if contact.any() else 0:.1f} cm above the floor (median)")
     else:

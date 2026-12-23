@@ -21,7 +21,7 @@ from pathlib import Path
 import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from common import GVHMR_DIR, copy_is_current, make_working_copy  # noqa: E402
+from common import GVHMR_DIR, copy_is_current, half_precision, make_working_copy  # noqa: E402
 
 PEOPLE_FILE = "people.json"
 
@@ -111,6 +111,7 @@ def person_boxes(person, num_frames, fill_gap):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--video", required=True)
+    ap.add_argument("--take_name", default=None, help="folder name of the take (default: the video's name)")
     ap.add_argument("--output_root", required=True)
     ap.add_argument("--people", type=int, default=1, help="how many people to capture (biggest first)")
     ap.add_argument("--f_mm", type=int, default=None)
@@ -131,6 +132,20 @@ def main():
     spec = importlib.util.spec_from_file_location("gvhmr_demo", GVHMR_DIR / "tools" / "demo" / "demo.py")
     demo = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(demo)
+    # the two big image networks run in 16 bit
+    plain_pose, plain_features = demo.VitPoseExtractor, demo.Extractor
+
+    def pose_extractor(*a, **k):
+        e = plain_pose(*a, **k)
+        half_precision(e.pose)
+        return e
+
+    def feature_extractor(*a, **k):
+        e = plain_features(*a, **k)
+        half_precision(e.extractor)
+        return e
+
+    demo.VitPoseExtractor, demo.Extractor = pose_extractor, feature_extractor
 
     # the folders are set below; Hydra only gets a plain placeholder name (take names may hold dots, spaces...)
     overrides = ["video_name=take", "static_cam=True", "verbose=False", "use_dpvo=False", f"output_root={out_root.as_posix()}"]
@@ -139,7 +154,7 @@ def main():
     with initialize_config_module(version_base="1.3", config_module="hmr4d.configs"):
         register_store_gvhmr()
         cfg = compose(config_name="demo", overrides=overrides)
-    take_dir = out_root / video.stem
+    take_dir = out_root / (args.take_name or video.stem)
     cfg.output_dir = str(take_dir)
     take_dir.mkdir(parents=True, exist_ok=True)
     (take_dir / "preprocess").mkdir(exist_ok=True)

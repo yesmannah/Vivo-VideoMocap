@@ -62,6 +62,9 @@ def main():
     parents = body.parents.numpy()[: MF.NUM_JOINTS].astype(int)
     J = MF.rest_joints(body, pw["betas"].mean(0))
     motion = MF.smplx_to_motion(pw, J, parents, fps)
+    seen = MF.arm_visibility(gdir, F)
+    if seen is not None:
+        motion["seen"] = seen
 
     cfg = {"adapt": not args.no_adapt, "footlock": not args.no_footlock}
     if args.smooth_s is not None:
@@ -98,7 +101,7 @@ def main():
 
     rep = out["report"]
     summary = {k: rep.get(k) for k in ("frames", "fps", "noise_mm", "strength", "bone_stretch_mm", "knee_change_deg",
-                                       "moved_mean_pct", "jumps_smoothed", "jumps_left", "before", "after")}
+                                       "moved_mean_pct", "jumps_smoothed", "jumps_left", "pops_repaired", "unseen_filled", "before", "after")}
     summary["hands_relaxed_by_lissom"] = lissom_hands
     summary["lissom_dir"] = str(lissom)
     summary["settings"] = args.settings

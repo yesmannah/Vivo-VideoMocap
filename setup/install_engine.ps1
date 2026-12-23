@@ -3,7 +3,7 @@
 #   engine\conda   Miniforge (conda-forge), only used to make the environment below
 #   engine\env     Python 3.10 + torch (CUDA 12.8) + the packages of GVHMR and WiLoR, ffmpeg
 #   engine\blender portable Blender 3.6 LTS for the FBX export (skipped when Blender 3.6 is installed); the same
-#                  Blender as the other Character Studio tools (Rigsmith AutoRig, Lissom, One Click Retarget)
+#                  Blender as the other Actorsmith Studio tools (Rigsmith AutoRig, Lissom, One Click Retarget)
 #   GVHMR\, WiLoR\ the original sources of the two models (unchanged), with their downloaded weights
 # The SMPL-X and MANO models need a free sign-up on their sites, so they are not downloaded here: put the zip files
 # you downloaded (or the extracted files) into the "models" folder and run this again.

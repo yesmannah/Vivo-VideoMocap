@@ -72,7 +72,7 @@ class Viewport(QOpenGLWidget):
         for i in range(4):
             button = QToolButton(self)
             button.setStyleSheet("QToolButton { background: rgba(20, 21, 24, 170); color: #c8ccd4; border: none; border-radius: 3px;"
-                                 " padding: 2px 7px; font-weight: bold; } QToolButton:hover { color: white; background: rgba(40, 44, 52, 220); }")
+                                 " padding: 2px 7px; font-weight: 600; } QToolButton:hover { color: white; background: rgba(40, 44, 52, 220); }")
             button.setToolTip("Change this view")
             button.clicked.connect(lambda _=False, index=i: self._choose_view(index))
             button.hide()
