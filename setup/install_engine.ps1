@@ -206,6 +206,7 @@ if ($missing.Count -eq 0) { Done "SMPL-X and MANO ready" }
 # ---------------------------------------------------------------- 6. Blender (FBX export)
 Step "6/6  Blender for the FBX export"
 $installedBlender = Get-ChildItem "C:\Program Files\Blender Foundation\Blender 3.6" -Filter blender.exe -ErrorAction SilentlyContinue | Select-Object -First 1
+if ($env:BLENDER_EXE -and (Test-Path $env:BLENDER_EXE)) { $installedBlender = Get-Item $env:BLENDER_EXE }  # e.g. the one of Actorsmith Studio
 $portable = Get-ChildItem (Join-Path $Engine "blender") -Recurse -Filter blender.exe -ErrorAction SilentlyContinue | Select-Object -First 1
 if ($portable) { Done "portable Blender: $($portable.FullName)" }
 elseif ($installedBlender) { Done "installed Blender: $($installedBlender.FullName)" }
